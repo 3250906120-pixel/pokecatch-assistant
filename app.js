@@ -8495,6 +8495,10 @@
   var UG_BATCH_EXTRAS = /* @__PURE__ */ new WeakMap();
   var UG_RULES_CACHE_IDS = /* @__PURE__ */ new WeakMap();
   var NEXT_UG_RULES_CACHE_ID = 1;
+  function markScoringImmutableBatch(cache) {
+    const ext = getBatchExtras(cache);
+    if (!ext.immutableMonKeys) ext.immutableMonKeys = /* @__PURE__ */ new WeakMap();
+  }
   function getRulesCacheId(rules) {
     let id = UG_RULES_CACHE_IDS.get(rules);
     if (id === void 0) {
@@ -9282,14 +9286,18 @@
         if (diff > 1e-4) return true;
         if (diff < -1e-4) return false;
         if (cand.totalVal > cur.totalVal + 0.5) return true;
-        if (Math.abs(cand.totalVal - cur.totalVal) <= 0.5 && cand.grantsFp && !cur.grantsFp) return true;
-        return false;
+        if (cand.totalVal < cur.totalVal - 0.5) return false;
+        if (cand.durMs < cur.durMs - 1e3) return true;
+        if (cand.durMs > cur.durMs + 1e3) return false;
+        return cand.grantsFp && !cur.grantsFp;
       }
       if (planMode === "fastest") {
-        if (cand.fl >= cur.fl && cand.durMs < cur.durMs - 1e3) return true;
-        if (cur.fl >= cand.fl && cur.durMs < cand.durMs - 1e3) return false;
         if (cand.totalVal > cur.totalVal + 0.5) return true;
-        return Math.abs(cand.totalVal - cur.totalVal) <= 0.5 && cand.grantsFp && !cur.grantsFp;
+        if (cand.totalVal < cur.totalVal - 0.5) return false;
+        if (cand.durMs < cur.durMs - 1e3) return true;
+        if (cand.durMs > cur.durMs + 1e3) return false;
+        if (cand.fl !== cur.fl) return cand.fl > cur.fl;
+        return cand.grantsFp && !cur.grantsFp;
       }
       return cand.totalVal > cur.totalVal + 0.5 || Math.abs(cand.totalVal - cur.totalVal) <= 0.5 && (cand.fl > cur.fl || cand.fl === cur.fl && cand.grantsFp && !cur.grantsFp);
     };
@@ -10842,6 +10850,7 @@
     }
     if (sendSlots.length < 2) return;
     sendSlots.sort((a, b) => a.execOrder - b.execOrder);
+    const teamSize = Number(rules.config.UNDERGROUND.TEAM ?? 3);
     const todayUsed = collectUgTodayUsedUids(save, parisDay);
     const excluded = new Set(todayUsed);
     for (const cu of collectCandyRunBlockedUids(save)) excluded.add(cu);
@@ -10869,37 +10878,81 @@
       parisDay,
       excludeUids: excluded
     });
-    const mineSet = /* @__PURE__ */ new Set();
-    const allMons = [];
-    const monByUid = /* @__PURE__ */ new Map();
-    const whereByUid = /* @__PURE__ */ new Map();
-    const ownerDoneBayByUid = /* @__PURE__ */ new Map();
-    const ownCandMons = [];
+    const rawRecs = [];
+    const seenUids = /* @__PURE__ */ new Set();
     for (const p of basePooled) {
-      if (!p.mon.uid) continue;
-      allMons.push(p.mon);
-      mineSet.add(p.mon.uid);
-      monByUid.set(p.mon.uid, p.mon);
-      whereByUid.set(p.mon.uid, p.where);
-      ownCandMons.push(p.mon);
+      const uid = p.mon.uid;
+      if (!uid || seenUids.has(uid)) continue;
+      seenUids.add(uid);
+      rawRecs.push({ mon: p.mon, uid, where: p.where, friendOffer: null, ownerDoneBay: -1 });
     }
     for (const r of releasedEntries) {
-      if (!r.mon.uid) continue;
-      allMons.push(r.mon);
-      mineSet.add(r.mon.uid);
-      monByUid.set(r.mon.uid, r.mon);
-      whereByUid.set(r.mon.uid, "under");
-      ownerDoneBayByUid.set(r.mon.uid, r.bayIdx);
-      ownCandMons.push(r.mon);
+      const uid = r.mon.uid;
+      if (!uid || seenUids.has(uid)) continue;
+      seenUids.add(uid);
+      rawRecs.push({ mon: r.mon, uid, where: "under", friendOffer: null, ownerDoneBay: r.bayIdx });
     }
-    const friendByUid = /* @__PURE__ */ new Map();
     for (const fo of friendOffers) {
-      if (!fo.mon.uid) continue;
-      allMons.push(fo.mon);
-      monByUid.set(fo.mon.uid, fo.mon);
-      whereByUid.set(fo.mon.uid, "friendLend");
-      friendByUid.set(fo.mon.uid, fo);
+      const uid = fo.mon.uid;
+      if (!uid || seenUids.has(uid)) continue;
+      seenUids.add(uid);
+      rawRecs.push({ mon: fo.mon, uid, where: "friendLend", friendOffer: fo, ownerDoneBay: -1 });
     }
+    if (rawRecs.length === 0) return;
+    rawRecs.sort((a, b) => a.uid.localeCompare(b.uid));
+    const flUsed = save?.fl?.day === parisDay ? save?.fl?.used ?? {} : {};
+    const dailyCap = rules.friendsConfig.MAX || 3;
+    const friendUsedBefore = /* @__PURE__ */ new Map();
+    for (const [k, v] of Object.entries(flUsed)) {
+      if (!v || !k.startsWith("f:")) continue;
+      const fid = k.split(":")[1];
+      if (fid) friendUsedBefore.set(fid, (friendUsedBefore.get(fid) ?? 0) + 1);
+    }
+    const friendIdToIdx = /* @__PURE__ */ new Map();
+    const friendRemainArr = [];
+    const registerFriend = (friendId) => {
+      const hit = friendIdToIdx.get(friendId);
+      if (hit !== void 0) return hit;
+      const idx = friendRemainArr.length;
+      friendIdToIdx.set(friendId, idx);
+      friendRemainArr.push(Math.max(0, dailyCap - (friendUsedBefore.get(friendId) ?? 0)));
+      return idx;
+    };
+    const metas = [];
+    const gidByUid = /* @__PURE__ */ new Map();
+    const mineSet = /* @__PURE__ */ new Set();
+    const allMons = [];
+    const ownGids = [];
+    const friendGids = [];
+    for (let i = 0; i < rawRecs.length; i++) {
+      const rec = rawRecs[i];
+      const mega = isMegaId(rules, rec.mon.id);
+      const fIdx = rec.friendOffer ? registerFriend(rec.friendOffer.friendId) : -1;
+      const meta = {
+        gid: i,
+        mon: rec.mon,
+        uid: rec.uid,
+        where: rec.where,
+        isMega: mega,
+        beingKey: mega ? null : beingOf(rules, rec.mon),
+        friendOffer: rec.friendOffer,
+        friendIdx: fIdx,
+        lootBonus: rec.friendOffer?.lootBonus ?? 0,
+        grantsFp: Boolean(rec.friendOffer?.grantsFriendshipPoint),
+        ownerDoneBay: rec.ownerDoneBay
+      };
+      metas.push(meta);
+      gidByUid.set(rec.uid, i);
+      allMons.push(rec.mon);
+      if (rec.friendOffer) {
+        friendGids.push(i);
+      } else {
+        mineSet.add(rec.uid);
+        ownGids.push(i);
+      }
+    }
+    const G = metas.length;
+    const F = friendRemainArr.length;
     const batchCache = opts._batchCache ?? {
       dexBonus: buildDexBonusMap(save, rules),
       themeScores: /* @__PURE__ */ new Map()
@@ -10916,244 +10969,864 @@
     const modeTable = buildUgModeFloorTable(rules, save, megaOpen, planMode);
     const maxFloors = modeTable.maxFloors;
     const geoTier = modeTable.geoTier;
-    const uniqueThemes = [...new Set(sendSlots.map((s) => s.theme))];
-    const topOwnByTheme = /* @__PURE__ */ new Map();
-    const topFriendsByTheme = /* @__PURE__ */ new Map();
-    for (const th of uniqueThemes) {
-      const preOwn = ownCandMons.map((m) => ({
-        mon: m,
-        uid: m.uid ?? String(m.id),
-        sc: scoreMonCached(rules, m, th, ctx, batchCache),
-        bp: getMonBasePowerCached(rules, m, ctx, batchCache)
-      }));
-      const bySc = preOwn.slice().sort((a, b) => b.sc - a.sc || a.uid.localeCompare(b.uid));
-      const byBp = preOwn.slice().sort((a, b) => b.bp - a.bp || a.uid.localeCompare(b.uid));
-      const mergedOwn = /* @__PURE__ */ new Map();
-      for (let i = 0; i < Math.min(16, bySc.length); i++) mergedOwn.set(bySc[i].uid, bySc[i]);
-      for (let i = 0; i < Math.min(20, byBp.length); i++) {
-        const x = byBp[i];
-        if (!mergedOwn.has(x.uid)) mergedOwn.set(x.uid, x);
-      }
-      const ownRanked = [...mergedOwn.values()].map((x) => ({
-        mon: x.mon,
-        uid: x.uid,
-        sc: x.sc,
-        soloAnaF: getUgMonThemeMatchupCached(rules, x.mon, th, ctx, batchCache)?.soloAnaF ?? 1
-      })).sort((a, b) => b.soloAnaF - a.soloAnaF || b.sc - a.sc || a.uid.localeCompare(b.uid));
-      topOwnByTheme.set(th, ownRanked.slice(0, 20).map((x) => x.mon));
-      if (friendOffers.length > 0) {
-        const preF = friendOffers.map((fo) => ({
-          fo,
-          uid: fo.mon.uid ?? String(fo.mon.id),
-          sc: scoreMonCached(rules, fo.mon, th, ctx, batchCache),
-          bp: getMonBasePowerCached(rules, fo.mon, ctx, batchCache)
-        }));
-        const fBySc = preF.slice().sort((a, b) => b.sc - a.sc || a.uid.localeCompare(b.uid));
-        const fByBp = preF.slice().sort((a, b) => b.bp - a.bp || a.uid.localeCompare(b.uid));
-        const mergedF = /* @__PURE__ */ new Map();
-        for (let i = 0; i < Math.min(10, fBySc.length); i++) mergedF.set(fBySc[i].uid, fBySc[i]);
-        for (let i = 0; i < Math.min(10, fByBp.length); i++) {
-          const x = fByBp[i];
-          if (!mergedF.has(x.uid)) mergedF.set(x.uid, x);
-        }
-        const fRanked = [...mergedF.values()].map((x) => ({
-          fo: x.fo,
-          uid: x.uid,
-          sc: x.sc,
-          soloAnaF: getUgMonThemeMatchupCached(rules, x.fo.mon, th, ctx, batchCache)?.soloAnaF ?? 1
-        }));
-        if (geoTier > 0) {
-          fRanked.sort((a, b) => b.soloAnaF - a.soloAnaF || b.sc - a.sc || b.fo.lootBonus - a.fo.lootBonus || a.uid.localeCompare(b.uid));
-          topFriendsByTheme.set(th, fRanked.slice(0, 10).map((x) => x.fo.mon));
-        } else {
-          const bySolo = fRanked.slice().sort((a, b) => b.soloAnaF - a.soloAnaF || b.sc - a.sc || a.uid.localeCompare(b.uid));
-          const byBoost = fRanked.slice().sort((a, b) => b.soloAnaF + b.fo.lootBonus * 35 - (a.soloAnaF + a.fo.lootBonus * 35) || b.sc - a.sc || a.uid.localeCompare(b.uid));
-          const seenF = /* @__PURE__ */ new Set();
-          const pickedF = [];
-          for (const x of bySolo.slice(0, 6)) {
-            seenF.add(x.uid);
-            pickedF.push(x.fo.mon);
-          }
-          for (const x of byBoost.slice(0, 6)) {
-            if (!seenF.has(x.uid) && pickedF.length < 10) {
-              seenF.add(x.uid);
-              pickedF.push(x.fo.mon);
-            }
-          }
-          topFriendsByTheme.set(th, pickedF);
-        }
-      } else {
-        topFriendsByTheme.set(th, []);
-      }
-    }
-    const teams = sendSlots.map((s) => {
-      const origTeam = bayInputs[s.inputIdx]?.team ?? [];
-      const mons = [];
-      for (const rm of origTeam) {
-        const hit = monByUid.get(rm.uid);
-        if (hit) mons.push(hit);
-      }
-      return mons;
-    });
-    if (teams.some((t) => t.length === 0)) return;
-    const flUsed = save?.fl?.day === parisDay ? save?.fl?.used ?? {} : {};
-    const dailyCap = rules.friendsConfig.MAX || 3;
-    const friendUsedBefore = /* @__PURE__ */ new Map();
-    for (const [k, v] of Object.entries(flUsed)) {
-      if (!v || !k.startsWith("f:")) continue;
-      const fid = k.split(":")[1];
-      if (fid) friendUsedBefore.set(fid, (friendUsedBefore.get(fid) ?? 0) + 1);
-    }
     const sendExecByBayIdx = /* @__PURE__ */ new Map();
     for (const s of sendSlots) sendExecByBayIdx.set(s.bayIdx, s.execOrder);
-    const canSlotUseMon = (slotExecOrder, mon) => {
-      if (!mon.uid) return false;
-      const ownerBay = ownerDoneBayByUid.get(mon.uid);
-      if (ownerBay === void 0) return true;
+    const canSlotUseGid = (slotExecOrder, gid) => {
+      const ownerBay = metas[gid].ownerDoneBay;
+      if (ownerBay < 0) return true;
       const colOrder = collectOnlyExecByBayIdx.get(ownerBay);
       if (colOrder !== void 0 && colOrder < slotExecOrder) return true;
       const sendOrder = sendExecByBayIdx.get(ownerBay);
       if (sendOrder !== void 0 && sendOrder <= slotExecOrder) return true;
       return false;
     };
-    const evalSingleBay = (theme, mons) => {
-      if (mons.length === 0) return { floors: 0, geo: 0, durMs: 0, totalVal: 0, fbGain: 0, lootBonus: 0 };
-      let lootBonus = 0;
-      for (let i = 0; i < mons.length; i++) {
-        const u = mons[i].uid ?? "";
-        const fo = friendByUid.get(u);
-        if (fo && fo.lootBonus > lootBonus) lootBonus = fo.lootBonus;
+    let hasReleaseDep = false;
+    for (let g = 0; g < G; g++) {
+      if (metas[g].ownerDoneBay < 0) continue;
+      let allAllowed = true;
+      for (let si = 0; si < sendSlots.length; si++) {
+        if (!canSlotUseGid(sendSlots[si].execOrder, g)) {
+          allAllowed = false;
+          break;
+        }
       }
-      const fl = estimateTeamFloorsCached(rules, mons, theme, ctx, 1, maxFloors, batchCache);
-      const geo = geoTier > 0 ? modeTable.bestGeo[fl] ?? 0 : 0;
-      const durMs = modeTable.bestDurMs[fl] ?? 0;
-      const baseVal = modeTable.bestBaseVal[fl] ?? 0;
-      const fbGain = lootBonus > 0 ? Math.round(((modeTable.bestMoney[fl] ?? 0) + (modeTable.bestShards[fl] ?? 0) * SHARD_VALUE_WEIGHT) * lootBonus) : 0;
-      return { floors: fl, geo, durMs, totalVal: baseVal + fbGain, fbGain, lootBonus };
-    };
-    const evalAll = (curTeams) => {
-      let sumFloors = 0;
-      let sumGeo = 0;
-      let maxDur = 0;
-      let sumDur = 0;
-      let sumVal = 0;
-      for (let i = 0; i < sendSlots.length; i++) {
-        const ev = evalSingleBay(sendSlots[i].theme, curTeams[i]);
-        sumFloors += ev.floors;
-        sumGeo += ev.geo;
-        if (ev.durMs > maxDur) maxDur = ev.durMs;
-        sumDur += ev.durMs;
-        sumVal += ev.totalVal;
-      }
-      return { sumFloors, sumGeo, maxDur, sumDur, sumVal };
-    };
-    const isObjBetter = (cand, cur) => {
-      if (geoTier > 0) {
-        const diff = cand.sumGeo - cur.sumGeo;
-        if (diff > 1e-4) return true;
-        if (diff < -1e-4) return false;
-        if (cand.sumVal > cur.sumVal + 0.5) return true;
-        if (cand.sumVal < cur.sumVal - 0.5) return false;
-        return cand.maxDur < cur.maxDur - 1e3;
-      }
-      if (planMode === "balanced") {
-        if (cand.sumVal > cur.sumVal + 0.5) return true;
-        if (cand.sumVal < cur.sumVal - 0.5) return false;
-        if (cand.sumFloors > cur.sumFloors) return true;
-        if (cand.sumFloors < cur.sumFloors) return false;
-        return cand.maxDur < cur.maxDur - 1e3;
-      }
-      if (cand.sumFloors < cur.sumFloors) return false;
-      if (cand.maxDur < cur.maxDur - 1e3) return true;
-      if (cand.maxDur > cur.maxDur + 1e3) return false;
-      if (cand.sumDur < cur.sumDur - 1e3) return true;
-      if (cand.sumDur > cur.sumDur + 1e3) return false;
-      return cand.sumVal > cur.sumVal + 0.5;
-    };
-    const usedSet = /* @__PURE__ */ new Set();
-    const friendCountInPlan = /* @__PURE__ */ new Map();
-    for (const t of teams) {
-      for (const m of t) {
-        if (!m.uid) continue;
-        usedSet.add(m.uid);
-        const fo = friendByUid.get(m.uid);
-        if (fo) friendCountInPlan.set(fo.friendId, (friendCountInPlan.get(fo.friendId) ?? 0) + 1);
+      if (!allAllowed) {
+        hasReleaseDep = true;
+        break;
       }
     }
-    let curObj = evalAll(teams);
-    for (let round = 0; round < 4; round++) {
-      let improved = false;
-      for (let i = 0; i < sendSlots.length; i++) {
-        for (let j = i + 1; j < sendSlots.length; j++) {
-          const ti = teams[i];
-          const tj = teams[j];
-          const ei = sendSlots[i].execOrder;
-          const ej = sendSlots[j].execOrder;
-          for (let ai = 0; ai < ti.length; ai++) {
-            for (let bj = 0; bj < tj.length; bj++) {
-              const ma = ti[ai];
-              const mb = tj[bj];
-              if (!canSlotUseMon(ei, mb) || !canSlotUseMon(ej, ma)) continue;
-              const nextTi = ti.slice();
-              nextTi[ai] = mb;
-              const nextTj = tj.slice();
-              nextTj[bj] = ma;
-              if (!isUgTripleLegal(rules, nextTi) || !isUgTripleLegal(rules, nextTj)) continue;
-              teams[i] = nextTi;
-              teams[j] = nextTj;
-              const candObj = evalAll(teams);
-              if (isObjBetter(candObj, curObj)) {
-                curObj = candObj;
-                improved = true;
-              } else {
-                teams[i] = ti;
-                teams[j] = tj;
+    const solveSlots = sendSlots.slice();
+    if (!hasReleaseDep) {
+      solveSlots.sort(
+        (a, b) => a.theme.localeCompare(b.theme) || (a.st === "done" ? 0 : 1) - (b.st === "done" ? 0 : 1) || a.bayIdx - b.bayIdx
+      );
+    }
+    const M = solveSlots.length;
+    const canonicalOrder = Array.from({ length: M }, (_, idx) => idx).sort((a, b) => {
+      const sa = solveSlots[a];
+      const sb = solveSlots[b];
+      return sa.theme.localeCompare(sb.theme) || (sa.st === "done" ? 0 : 1) - (sb.st === "done" ? 0 : 1);
+    });
+    const canPairMeta = (a, b) => {
+      if (a.gid === b.gid) return false;
+      if (a.isMega && b.isMega) return false;
+      if (a.friendIdx >= 0 && b.friendIdx >= 0) return false;
+      if (a.beingKey !== null && b.beingKey !== null && a.beingKey === b.beingKey) return false;
+      if (teamApart(rules, a.mon.id, b.mon.id)) return false;
+      return true;
+    };
+    const makeTeamCand = (theme, gids) => {
+      const len = gids.length;
+      if (len < teamSize) {
+        const sortedGids2 = len <= 1 ? gids.slice() : gids.slice().sort((a, b) => a - b);
+        return {
+          gids: sortedGids2,
+          len,
+          g0: sortedGids2[0] ?? -1,
+          g1: sortedGids2[1] ?? -1,
+          g2: sortedGids2[2] ?? -1,
+          friendIdx: -1,
+          grantsFp: false,
+          hasMega: false,
+          floors: 0,
+          geo: 0,
+          durMs: 0,
+          totalVal: 0,
+          fbGain: 0,
+          lootBonus: 0,
+          teamKey: len === 0 ? "" : sortedGids2.map((g) => metas[g].uid).join(",")
+        };
+      }
+      const sortedGids = len <= 1 ? gids.slice() : gids.slice().sort((a, b) => a - b);
+      const mons = new Array(len);
+      let friendIdx = -1;
+      let lootBonus = 0;
+      let grantsFp = false;
+      let hasMega = false;
+      for (let i = 0; i < len; i++) {
+        const meta = metas[sortedGids[i]];
+        mons[i] = meta.mon;
+        if (meta.isMega) hasMega = true;
+        if (meta.friendIdx >= 0) {
+          friendIdx = meta.friendIdx;
+          if (meta.lootBonus > lootBonus) lootBonus = meta.lootBonus;
+          if (meta.grantsFp) grantsFp = true;
+        }
+      }
+      const floors = estimateTeamFloorsCached(rules, mons, theme, ctx, 1, maxFloors, batchCache);
+      const geo = geoTier > 0 ? modeTable.bestGeo[floors] ?? 0 : 0;
+      const durMs = modeTable.bestDurMs[floors] ?? 0;
+      const baseVal = modeTable.bestBaseVal[floors] ?? 0;
+      const fbGain = lootBonus > 0 ? Math.round(((modeTable.bestMoney[floors] ?? 0) + (modeTable.bestShards[floors] ?? 0) * SHARD_VALUE_WEIGHT) * lootBonus) : 0;
+      const teamKey2 = sortedGids.map((g) => metas[g].uid).join(",");
+      return {
+        gids: sortedGids,
+        len,
+        g0: sortedGids[0] ?? -1,
+        g1: sortedGids[1] ?? -1,
+        g2: sortedGids[2] ?? -1,
+        friendIdx,
+        grantsFp,
+        hasMega,
+        floors,
+        geo,
+        durMs,
+        totalVal: baseVal + fbGain,
+        fbGain,
+        lootBonus,
+        teamKey: teamKey2
+      };
+    };
+    const cmpSingleCandDesc = (a, b) => {
+      if (geoTier > 0) {
+        const dg = b.geo - a.geo;
+        if (Math.abs(dg) > 1e-9) return dg > 0 ? 1 : -1;
+        const dv2 = b.totalVal - a.totalVal;
+        if (Math.abs(dv2) > 0.5) return dv2 > 0 ? 1 : -1;
+        const dd2 = a.durMs - b.durMs;
+        if (Math.abs(dd2) > 1e3) return dd2 > 0 ? 1 : -1;
+        if (b.floors !== a.floors) return b.floors - a.floors;
+        if (a.grantsFp !== b.grantsFp) return a.grantsFp ? -1 : 1;
+        return a.teamKey.localeCompare(b.teamKey);
+      }
+      if (planMode === "fastest") {
+        const dv2 = b.totalVal - a.totalVal;
+        if (Math.abs(dv2) > 0.5) return dv2 > 0 ? 1 : -1;
+        const dd2 = a.durMs - b.durMs;
+        if (Math.abs(dd2) > 1e3) return dd2 > 0 ? 1 : -1;
+        if (b.floors !== a.floors) return b.floors - a.floors;
+        if (a.grantsFp !== b.grantsFp) return a.grantsFp ? -1 : 1;
+        return a.teamKey.localeCompare(b.teamKey);
+      }
+      const dv = b.totalVal - a.totalVal;
+      if (Math.abs(dv) > 0.5) return dv > 0 ? 1 : -1;
+      if (b.floors !== a.floors) return b.floors - a.floors;
+      const dd = a.durMs - b.durMs;
+      if (Math.abs(dd) > 1e3) return dd > 0 ? 1 : -1;
+      if (a.grantsFp !== b.grantsFp) return a.grantsFp ? -1 : 1;
+      return a.teamKey.localeCompare(b.teamKey);
+    };
+    const cmpPlanObj = (cand, cur) => {
+      if (geoTier > 0) {
+        const dg = cand.sumGeo - cur.sumGeo;
+        if (dg > 1e-9) return 1;
+        if (dg < -1e-9) return -1;
+        const dv2 = cand.sumVal - cur.sumVal;
+        if (dv2 > 0.5) return 1;
+        if (dv2 < -0.5) return -1;
+        const dd2 = cur.maxDur - cand.maxDur;
+        if (dd2 > 1e3) return 1;
+        if (dd2 < -1e3) return -1;
+        if (cand.sumFloors !== cur.sumFloors) return cand.sumFloors > cur.sumFloors ? 1 : -1;
+        if (cand.grantsFpCount !== cur.grantsFpCount) return cand.grantsFpCount > cur.grantsFpCount ? 1 : -1;
+        return 0;
+      }
+      if (planMode === "fastest") {
+        const dv2 = cand.sumVal - cur.sumVal;
+        if (dv2 > 0.5) return 1;
+        if (dv2 < -0.5) return -1;
+        const dd2 = cur.maxDur - cand.maxDur;
+        if (dd2 > 1e3) return 1;
+        if (dd2 < -1e3) return -1;
+        const sd = cur.sumDur - cand.sumDur;
+        if (sd > 1e3) return 1;
+        if (sd < -1e3) return -1;
+        if (cand.sumFloors !== cur.sumFloors) return cand.sumFloors > cur.sumFloors ? 1 : -1;
+        if (cand.grantsFpCount !== cur.grantsFpCount) return cand.grantsFpCount > cur.grantsFpCount ? 1 : -1;
+        return 0;
+      }
+      const dv = cand.sumVal - cur.sumVal;
+      if (dv > 0.5) return 1;
+      if (dv < -0.5) return -1;
+      if (cand.sumFloors !== cur.sumFloors) return cand.sumFloors > cur.sumFloors ? 1 : -1;
+      const dd = cur.maxDur - cand.maxDur;
+      if (dd > 1e3) return 1;
+      if (dd < -1e3) return -1;
+      if (cand.grantsFpCount !== cur.grantsFpCount) return cand.grantsFpCount > cur.grantsFpCount ? 1 : -1;
+      return 0;
+    };
+    const ownRankedCache = /* @__PURE__ */ new Map();
+    const friendRankedCache = /* @__PURE__ */ new Map();
+    let basePowerCache = null;
+    const getBasePower = (g) => {
+      if (!basePowerCache) {
+        basePowerCache = new Float64Array(G);
+        for (let i = 0; i < G; i++) {
+          basePowerCache[i] = getMonBasePowerCached(rules, metas[i].mon, ctx, batchCache);
+        }
+      }
+      return basePowerCache[g];
+    };
+    const getOwnRankedForTheme = (th) => {
+      const hit = ownRankedCache.get(th);
+      if (hit) return hit;
+      if (ownGids.length <= 18) {
+        const ranked2 = ownGids.map((g) => ({
+          g,
+          sc: scoreMonCached(rules, metas[g].mon, th, ctx, batchCache),
+          soloAnaF: getUgMonThemeMatchupCached(rules, metas[g].mon, th, ctx, batchCache)?.soloAnaF ?? 1
+        })).sort((a, b) => b.soloAnaF - a.soloAnaF || b.sc - a.sc || a.g - b.g).map((x) => x.g);
+        ownRankedCache.set(th, ranked2);
+        return ranked2;
+      }
+      const pre = ownGids.map((g) => ({
+        g,
+        sc: scoreMonCached(rules, metas[g].mon, th, ctx, batchCache),
+        bp: getBasePower(g)
+      }));
+      const bySc = pre.slice().sort((a, b) => b.sc - a.sc || a.g - b.g);
+      const byBp = pre.slice().sort((a, b) => b.bp - a.bp || a.g - b.g);
+      const merged = /* @__PURE__ */ new Map();
+      for (let i = 0; i < Math.min(18, bySc.length); i++) merged.set(bySc[i].g, bySc[i]);
+      for (let i = 0; i < Math.min(24, byBp.length); i++) {
+        const x = byBp[i];
+        if (!merged.has(x.g)) merged.set(x.g, x);
+      }
+      const ranked = [...merged.values()].map((x) => ({
+        g: x.g,
+        sc: x.sc,
+        soloAnaF: getUgMonThemeMatchupCached(rules, metas[x.g].mon, th, ctx, batchCache)?.soloAnaF ?? 1
+      })).sort((a, b) => b.soloAnaF - a.soloAnaF || b.sc - a.sc || a.g - b.g).map((x) => x.g);
+      ownRankedCache.set(th, ranked);
+      return ranked;
+    };
+    const getFriendRankedForTheme = (th) => {
+      const hit = friendRankedCache.get(th);
+      if (hit) return hit;
+      if (friendGids.length === 0) {
+        friendRankedCache.set(th, []);
+        return [];
+      }
+      let poolList;
+      if (friendGids.length <= 12) {
+        poolList = friendGids.map((g) => ({
+          g,
+          sc: scoreMonCached(rules, metas[g].mon, th, ctx, batchCache)
+        }));
+      } else {
+        const pre = friendGids.map((g) => ({
+          g,
+          sc: scoreMonCached(rules, metas[g].mon, th, ctx, batchCache),
+          bp: getBasePower(g)
+        }));
+        const bySc = pre.slice().sort((a, b) => b.sc - a.sc || a.g - b.g);
+        const byBp = pre.slice().sort((a, b) => b.bp - a.bp || a.g - b.g);
+        const merged = /* @__PURE__ */ new Map();
+        for (let i = 0; i < Math.min(12, bySc.length); i++) merged.set(bySc[i].g, bySc[i]);
+        for (let i = 0; i < Math.min(12, byBp.length); i++) {
+          const x = byBp[i];
+          if (!merged.has(x.g)) merged.set(x.g, x);
+        }
+        poolList = [...merged.values()];
+      }
+      const enriched = poolList.map((x) => ({
+        g: x.g,
+        sc: x.sc,
+        lootBonus: metas[x.g].lootBonus,
+        soloAnaF: getUgMonThemeMatchupCached(rules, metas[x.g].mon, th, ctx, batchCache)?.soloAnaF ?? 1
+      }));
+      let picked;
+      if (geoTier > 0) {
+        picked = enriched.slice().sort((a, b) => b.soloAnaF - a.soloAnaF || b.sc - a.sc || b.lootBonus - a.lootBonus || a.g - b.g).slice(0, 10).map((x) => x.g);
+      } else {
+        const bySolo = enriched.slice().sort((a, b) => b.soloAnaF - a.soloAnaF || b.sc - a.sc || a.g - b.g);
+        const byBoost = enriched.slice().sort((a, b) => b.soloAnaF + b.lootBonus * 35 - (a.soloAnaF + a.lootBonus * 35) || b.sc - a.sc || a.g - b.g);
+        const seen = /* @__PURE__ */ new Set();
+        picked = [];
+        for (const x of bySolo.slice(0, 8)) {
+          seen.add(x.g);
+          picked.push(x.g);
+        }
+        for (const x of byBoost.slice(0, 6)) {
+          if (!seen.has(x.g) && picked.length < 12) {
+            seen.add(x.g);
+            picked.push(x.g);
+          }
+        }
+      }
+      friendRankedCache.set(th, picked);
+      return picked;
+    };
+    const maxKeepPerBay = M === 2 ? 180 : M === 3 ? 100 : 60;
+    const topDirect = M === 2 ? 30 : M === 3 ? 18 : 12;
+    const perMonCap = M === 2 ? 24 : M === 3 ? 14 : 9;
+    const minPureOwnKeep = M === 2 ? 20 : M === 3 ? 14 : 10;
+    const minNoMegaKeep = M === 2 ? 20 : M === 3 ? 14 : 10;
+    let anyBayTruncated = false;
+    const bayCands = new Array(M);
+    const bayTopOwn = new Array(M);
+    const bayTopFriends = new Array(M);
+    const scarcePool = ownGids.length + Math.min(M, friendGids.length) < teamSize * M;
+    for (let si = 0; si < M; si++) {
+      const slot = solveSlots[si];
+      const th = slot.theme;
+      const rawOwnRanked = getOwnRankedForTheme(th);
+      const rawFriendRanked = getFriendRankedForTheme(th);
+      const slotOwnAll = hasReleaseDep ? rawOwnRanked.filter((g) => canSlotUseGid(slot.execOrder, g)) : rawOwnRanked;
+      const slotFriends = rawFriendRanked.filter((g) => friendRemainArr[metas[g].friendIdx] > 0);
+      const ownEnumCap = slotOwnAll.length <= 18 ? slotOwnAll.length : 16;
+      const ownEnum = slotOwnAll.slice(0, ownEnumCap);
+      const inOwnEnum = new Set(ownEnum);
+      if (ownEnum.length < slotOwnAll.length) {
+        let nonMegaCnt = 0;
+        for (const g of ownEnum) if (!metas[g].isMega) nonMegaCnt++;
+        for (let i = ownEnumCap; i < slotOwnAll.length && nonMegaCnt < M * 2; i++) {
+          const g = slotOwnAll[i];
+          if (!metas[g].isMega && !inOwnEnum.has(g)) {
+            ownEnum.push(g);
+            inOwnEnum.add(g);
+            nonMegaCnt++;
+          }
+        }
+      }
+      bayTopOwn[si] = slotOwnAll.slice(0, 20);
+      bayTopFriends[si] = slotFriends.slice(0, 10);
+      const allCands = [];
+      const seenTeamKeys = /* @__PURE__ */ new Set();
+      const pushUniqueCand = (gids) => {
+        const c = makeTeamCand(th, gids);
+        if (seenTeamKeys.has(c.teamKey)) return;
+        seenTeamKeys.add(c.teamKey);
+        allCands.push(c);
+      };
+      if (teamSize === 3) {
+        const nOwn = ownEnum.length;
+        for (let i = 0; i < nOwn - 2; i++) {
+          const ma = metas[ownEnum[i]];
+          for (let j = i + 1; j < nOwn - 1; j++) {
+            const mb = metas[ownEnum[j]];
+            if (!canPairMeta(ma, mb)) continue;
+            const hasMegaAB = ma.isMega || mb.isMega;
+            for (let k = j + 1; k < nOwn; k++) {
+              const mc = metas[ownEnum[k]];
+              if (hasMegaAB && mc.isMega) continue;
+              if (!canPairMeta(ma, mc) || !canPairMeta(mb, mc)) continue;
+              pushUniqueCand([ma.gid, mb.gid, mc.gid]);
+            }
+          }
+        }
+        if (slotFriends.length > 0 && nOwn >= 2) {
+          const ownForFriendLen = nOwn <= 14 ? nOwn : 12;
+          for (let fi = 0; fi < slotFriends.length; fi++) {
+            const mf = metas[slotFriends[fi]];
+            for (let i = 0; i < ownForFriendLen - 1; i++) {
+              const ma = metas[ownEnum[i]];
+              if (!canPairMeta(mf, ma)) continue;
+              const hasMegaFA = mf.isMega || ma.isMega;
+              for (let j = i + 1; j < ownForFriendLen; j++) {
+                const mb = metas[ownEnum[j]];
+                if (hasMegaFA && mb.isMega) continue;
+                if (!canPairMeta(mf, mb) || !canPairMeta(ma, mb)) continue;
+                pushUniqueCand([mf.gid, ma.gid, mb.gid]);
               }
             }
           }
         }
       }
-      for (let i = 0; i < sendSlots.length; i++) {
-        const slot = sendSlots[i];
-        const candPool = [
-          ...topOwnByTheme.get(slot.theme) ?? [],
-          ...topFriendsByTheme.get(slot.theme) ?? []
-        ];
-        for (let ci = 0; ci < candPool.length; ci++) {
-          const candMon = candPool[ci];
-          if (!candMon.uid || usedSet.has(candMon.uid)) continue;
-          if (!canSlotUseMon(slot.execOrder, candMon)) continue;
-          const candFo = friendByUid.get(candMon.uid);
-          const ti = teams[i];
-          for (let ai = 0; ai < ti.length; ai++) {
-            const oldMon = ti[ai];
-            const oldFo = oldMon.uid ? friendByUid.get(oldMon.uid) : void 0;
-            if (candFo) {
-              const curCnt = (friendUsedBefore.get(candFo.friendId) ?? 0) + (friendCountInPlan.get(candFo.friendId) ?? 0);
-              const effectiveCnt = oldFo && oldFo.friendId === candFo.friendId ? curCnt - 1 : curCnt;
-              if (effectiveCnt >= dailyCap) continue;
-            }
-            const nextTi = ti.slice();
-            nextTi[ai] = candMon;
-            if (!isUgTripleLegal(rules, nextTi)) continue;
-            teams[i] = nextTi;
-            const candObj = evalAll(teams);
-            if (isObjBetter(candObj, curObj)) {
-              if (oldMon.uid) usedSet.delete(oldMon.uid);
-              usedSet.add(candMon.uid);
-              if (oldFo) friendCountInPlan.set(oldFo.friendId, Math.max(0, (friendCountInPlan.get(oldFo.friendId) ?? 1) - 1));
-              if (candFo) friendCountInPlan.set(candFo.friendId, (friendCountInPlan.get(candFo.friendId) ?? 0) + 1);
-              curObj = candObj;
-              improved = true;
+      if (allCands.length === 0 || scarcePool) {
+        pushUniqueCand([]);
+      }
+      const origTeam = bayInputs[slot.inputIdx]?.team ?? [];
+      if (origTeam.length === teamSize) {
+        const origGids = [];
+        let allValid = true;
+        for (const rm of origTeam) {
+          const g = gidByUid.get(rm.uid);
+          if (g === void 0 || !canSlotUseGid(slot.execOrder, g)) {
+            allValid = false;
+            break;
+          }
+          origGids.push(g);
+        }
+        if (allValid && origGids.length === teamSize && isUgTripleLegal(rules, origGids.map((g) => metas[g].mon))) {
+          pushUniqueCand(origGids);
+        }
+      }
+      allCands.sort(cmpSingleCandDesc);
+      if (allCands.length <= maxKeepPerBay) {
+        bayCands[si] = allCands;
+      } else {
+        anyBayTruncated = true;
+        const kept = [];
+        const keptSet = /* @__PURE__ */ new Set();
+        const monFreq = new Int32Array(G);
+        const addKept = (c) => {
+          if (keptSet.has(c.teamKey) || kept.length >= maxKeepPerBay) return false;
+          keptSet.add(c.teamKey);
+          kept.push(c);
+          for (let k = 0; k < c.len; k++) monFreq[c.gids[k]]++;
+          return true;
+        };
+        for (let i = 0; i < Math.min(topDirect, allCands.length); i++) addKept(allCands[i]);
+        const disjointUsed = new Uint8Array(G);
+        let disjointCount = 0;
+        for (let i = 0; i < allCands.length && disjointCount < M; i++) {
+          const c = allCands[i];
+          let clash = false;
+          for (let k = 0; k < c.len; k++) {
+            if (disjointUsed[c.gids[k]] !== 0) {
+              clash = true;
               break;
+            }
+          }
+          if (!clash) {
+            addKept(c);
+            for (let k = 0; k < c.len; k++) disjointUsed[c.gids[k]] = 1;
+            disjointCount++;
+          }
+        }
+        let pureOwnCnt = kept.filter((c) => c.friendIdx < 0).length;
+        let noMegaCnt = kept.filter((c) => !c.hasMega).length;
+        for (let i = 0; i < allCands.length && (pureOwnCnt < minPureOwnKeep || noMegaCnt < minNoMegaKeep) && kept.length < maxKeepPerBay; i++) {
+          const c = allCands[i];
+          if (keptSet.has(c.teamKey)) continue;
+          const needOwn = pureOwnCnt < minPureOwnKeep && c.friendIdx < 0;
+          const needNoMega = noMegaCnt < minNoMegaKeep && !c.hasMega;
+          if (!needOwn && !needNoMega) continue;
+          let overCap = false;
+          for (let k = 0; k < c.len; k++) {
+            if (monFreq[c.gids[k]] >= perMonCap) {
+              overCap = true;
+              break;
+            }
+          }
+          if (overCap) continue;
+          if (addKept(c)) {
+            if (c.friendIdx < 0) pureOwnCnt++;
+            if (!c.hasMega) noMegaCnt++;
+          }
+        }
+        for (let i = 0; i < allCands.length && kept.length < maxKeepPerBay; i++) {
+          const c = allCands[i];
+          if (keptSet.has(c.teamKey)) continue;
+          let overCap = false;
+          for (let k = 0; k < c.len; k++) {
+            if (monFreq[c.gids[k]] >= perMonCap) {
+              overCap = true;
+              break;
+            }
+          }
+          if (!overCap) addKept(c);
+        }
+        for (let i = 0; i < allCands.length && kept.length < maxKeepPerBay; i++) {
+          addKept(allCands[i]);
+        }
+        if ((scarcePool || disjointCount < M) && !keptSet.has("")) {
+          kept.push(makeTeamCand(th, []));
+        }
+        kept.sort(cmpSingleCandDesc);
+        bayCands[si] = kept;
+      }
+    }
+    if (bayCands.some((c) => c.length === 0)) return;
+    const searchOrder = Array.from({ length: M }, (_, i) => i).sort((a, b) => {
+      const la = bayCands[a].length;
+      const lb = bayCands[b].length;
+      if (la !== lb) return la - lb;
+      const da = bayCands[a][0].totalVal - (bayCands[a][Math.min(5, la - 1)]?.totalVal ?? 0);
+      const db = bayCands[b][0].totalVal - (bayCands[b][Math.min(5, lb - 1)]?.totalVal ?? 0);
+      return db - da || a - b;
+    });
+    const suffixMaxGeo = new Float64Array(M + 1);
+    const suffixMaxVal = new Float64Array(M + 1);
+    for (let d = M - 1; d >= 0; d--) {
+      const cands = bayCands[searchOrder[d]];
+      let maxGeo = 0;
+      let maxVal = 0;
+      for (let i = 0; i < cands.length; i++) {
+        const c = cands[i];
+        if (c.geo > maxGeo) maxGeo = c.geo;
+        if (c.totalVal > maxVal) maxVal = c.totalVal;
+      }
+      suffixMaxGeo[d] = suffixMaxGeo[d + 1] + maxGeo;
+      suffixMaxVal[d] = suffixMaxVal[d + 1] + maxVal;
+    }
+    const usedGid = new Uint8Array(G);
+    const friendRem = new Int32Array(friendRemainArr);
+    const friendFpUsed = new Int32Array(F);
+    const curPick = new Array(M);
+    let bestPick = null;
+    let bestObj = null;
+    let bestCanonKey = "";
+    const buildCanonKey = (picks) => {
+      let s = "";
+      for (let i = 0; i < M; i++) {
+        const idx = canonicalOrder[i];
+        if (i > 0) s += "|";
+        s += `${solveSlots[idx].theme}:${picks[idx].teamKey}`;
+      }
+      return s;
+    };
+    const considerLeaf = (sumGeo, sumVal, sumFloors, maxDur, sumDur, grantsFpCount) => {
+      const obj = { sumFloors, sumGeo, maxDur, sumDur, sumVal, grantsFpCount };
+      if (!bestObj) {
+        bestObj = obj;
+        bestPick = curPick.slice();
+        bestCanonKey = buildCanonKey(bestPick);
+        return;
+      }
+      const cmp = cmpPlanObj(obj, bestObj);
+      if (cmp > 0) {
+        bestObj = obj;
+        bestPick = curPick.slice();
+        bestCanonKey = buildCanonKey(bestPick);
+      } else if (cmp === 0) {
+        const ck = buildCanonKey(curPick);
+        if (ck < bestCanonKey) {
+          bestObj = obj;
+          bestPick = curPick.slice();
+          bestCanonKey = ck;
+        }
+      }
+    };
+    {
+      const gUsed = new Uint8Array(G);
+      const gRem = new Int32Array(friendRemainArr);
+      const gFp = new Uint8Array(F);
+      let gOk = true;
+      let sg = 0;
+      let sv = 0;
+      let sf = 0;
+      let md = 0;
+      let sd = 0;
+      let fp = 0;
+      for (let d = 0; d < M; d++) {
+        const slotIdx = searchOrder[d];
+        const cands = bayCands[slotIdx];
+        let chosen = null;
+        for (let i = 0; i < cands.length; i++) {
+          const c = cands[i];
+          let clash = false;
+          for (let k = 0; k < c.len; k++) {
+            if (gUsed[c.gids[k]] !== 0) {
+              clash = true;
+              break;
+            }
+          }
+          if (clash) continue;
+          if (c.friendIdx >= 0 && gRem[c.friendIdx] <= 0) continue;
+          chosen = c;
+          break;
+        }
+        if (!chosen) {
+          gOk = false;
+          break;
+        }
+        curPick[slotIdx] = chosen;
+        for (let k = 0; k < chosen.len; k++) gUsed[chosen.gids[k]] = 1;
+        if (chosen.friendIdx >= 0) {
+          gRem[chosen.friendIdx]--;
+          if (chosen.grantsFp && gFp[chosen.friendIdx] === 0) {
+            gFp[chosen.friendIdx] = 1;
+            fp++;
+          }
+        }
+        sg += chosen.geo;
+        sv += chosen.totalVal;
+        sf += chosen.floors;
+        if (chosen.durMs > md) md = chosen.durMs;
+        sd += chosen.durMs;
+      }
+      if (gOk) considerLeaf(sg, sv, sf, md, sd, fp);
+    }
+    const MAX_BNB_NODES = 2e4;
+    let nodesVisited = 0;
+    let hitNodeLimit = false;
+    const dfs = (depth, sumGeo, sumVal, sumFloors, maxDur, sumDur, grantsFpCount) => {
+      if (nodesVisited >= MAX_BNB_NODES) {
+        hitNodeLimit = true;
+        return;
+      }
+      nodesVisited++;
+      const slotIdx = searchOrder[depth];
+      const cands = bayCands[slotIdx];
+      const cLen = cands.length;
+      if (depth === M - 1) {
+        let foundFirst = false;
+        let firstGeo = 0;
+        let firstVal = 0;
+        for (let i = 0; i < cLen; i++) {
+          const c = cands[i];
+          if (foundFirst) {
+            if (geoTier > 0) {
+              if (c.geo < firstGeo - 1e-9) break;
+              if (c.totalVal < firstVal - 0.5) break;
             } else {
-              teams[i] = ti;
+              if (c.totalVal < firstVal - 0.5) break;
+            }
+          } else if (bestObj) {
+            if (geoTier > 0) {
+              const totGeo = sumGeo + c.geo;
+              if (totGeo < bestObj.sumGeo - 1e-9) break;
+              if (totGeo <= bestObj.sumGeo + 1e-9 && sumVal + c.totalVal < bestObj.sumVal - 0.5) break;
+            } else {
+              if (sumVal + c.totalVal < bestObj.sumVal - 0.5) break;
+            }
+          }
+          const len = c.len;
+          if (len === 3) {
+            if (usedGid[c.g0] !== 0 || usedGid[c.g1] !== 0 || usedGid[c.g2] !== 0) continue;
+          } else if (len === 2) {
+            if (usedGid[c.g0] !== 0 || usedGid[c.g1] !== 0) continue;
+          } else if (len === 1) {
+            if (usedGid[c.g0] !== 0) continue;
+          }
+          const fIdx = c.friendIdx;
+          if (fIdx >= 0 && friendRem[fIdx] <= 0) continue;
+          if (!foundFirst) {
+            foundFirst = true;
+            firstGeo = c.geo;
+            firstVal = c.totalVal;
+          }
+          const nextFp = fIdx >= 0 && c.grantsFp && friendFpUsed[fIdx] === 0 ? grantsFpCount + 1 : grantsFpCount;
+          curPick[slotIdx] = c;
+          considerLeaf(
+            sumGeo + c.geo,
+            sumVal + c.totalVal,
+            sumFloors + c.floors,
+            c.durMs > maxDur ? c.durMs : maxDur,
+            sumDur + c.durMs,
+            nextFp
+          );
+        }
+        return;
+      }
+      const nextSuffixGeo = suffixMaxGeo[depth + 1];
+      const nextSuffixVal = suffixMaxVal[depth + 1];
+      for (let i = 0; i < cLen; i++) {
+        const c = cands[i];
+        if (bestObj) {
+          if (geoTier > 0) {
+            const ubGeo = sumGeo + c.geo + nextSuffixGeo;
+            if (ubGeo < bestObj.sumGeo - 1e-9) break;
+            if (ubGeo <= bestObj.sumGeo + 1e-9 && sumVal + c.totalVal + nextSuffixVal < bestObj.sumVal - 0.5) continue;
+          } else {
+            if (sumVal + c.totalVal + nextSuffixVal < bestObj.sumVal - 0.5) break;
+          }
+        }
+        const len = c.len;
+        if (len === 3) {
+          if (usedGid[c.g0] !== 0 || usedGid[c.g1] !== 0 || usedGid[c.g2] !== 0) continue;
+        } else if (len === 2) {
+          if (usedGid[c.g0] !== 0 || usedGid[c.g1] !== 0) continue;
+        } else if (len === 1) {
+          if (usedGid[c.g0] !== 0) continue;
+        }
+        const fIdx = c.friendIdx;
+        if (fIdx >= 0 && friendRem[fIdx] <= 0) continue;
+        if (len === 3) {
+          usedGid[c.g0] = 1;
+          usedGid[c.g1] = 1;
+          usedGid[c.g2] = 1;
+        } else if (len === 2) {
+          usedGid[c.g0] = 1;
+          usedGid[c.g1] = 1;
+        } else if (len === 1) {
+          usedGid[c.g0] = 1;
+        }
+        let nextFp = grantsFpCount;
+        if (fIdx >= 0) {
+          friendRem[fIdx]--;
+          if (c.grantsFp && friendFpUsed[fIdx] === 0) nextFp++;
+          friendFpUsed[fIdx]++;
+        }
+        curPick[slotIdx] = c;
+        dfs(
+          depth + 1,
+          sumGeo + c.geo,
+          sumVal + c.totalVal,
+          sumFloors + c.floors,
+          c.durMs > maxDur ? c.durMs : maxDur,
+          sumDur + c.durMs,
+          nextFp
+        );
+        if (fIdx >= 0) {
+          friendRem[fIdx]++;
+          friendFpUsed[fIdx]--;
+        }
+        if (len === 3) {
+          usedGid[c.g0] = 0;
+          usedGid[c.g1] = 0;
+          usedGid[c.g2] = 0;
+        } else if (len === 2) {
+          usedGid[c.g0] = 0;
+          usedGid[c.g1] = 0;
+        } else if (len === 1) {
+          usedGid[c.g0] = 0;
+        }
+        if (hitNodeLimit) return;
+      }
+    };
+    dfs(0, 0, 0, 0, 0, 0, 0);
+    if (!bestPick || !bestObj) {
+      const fallbackUsed = new Uint8Array(G);
+      const fallbackRem = new Int32Array(friendRemainArr);
+      const fallbackPick = new Array(M);
+      for (let si = 0; si < M; si++) {
+        let chosen = null;
+        for (const c of bayCands[si]) {
+          let clash = false;
+          for (let k = 0; k < c.len; k++) {
+            if (fallbackUsed[c.gids[k]] !== 0) {
+              clash = true;
+              break;
+            }
+          }
+          if (clash) continue;
+          if (c.friendIdx >= 0 && fallbackRem[c.friendIdx] <= 0) continue;
+          chosen = c;
+          break;
+        }
+        if (!chosen) chosen = makeTeamCand(solveSlots[si].theme, []);
+        fallbackPick[si] = chosen;
+        for (let k = 0; k < chosen.len; k++) fallbackUsed[chosen.gids[k]] = 1;
+        if (chosen.friendIdx >= 0) fallbackRem[chosen.friendIdx]--;
+      }
+      bestPick = fallbackPick;
+    }
+    const evalPicksObj = (picks) => {
+      let sumFloors = 0;
+      let sumGeo = 0;
+      let maxDur = 0;
+      let sumDur = 0;
+      let sumVal = 0;
+      const fpSeen = new Uint8Array(F);
+      let grantsFpCount = 0;
+      for (let i = 0; i < M; i++) {
+        const c = picks[i];
+        sumFloors += c.floors;
+        sumGeo += c.geo;
+        if (c.durMs > maxDur) maxDur = c.durMs;
+        sumDur += c.durMs;
+        sumVal += c.totalVal;
+        if (c.friendIdx >= 0 && c.grantsFp && fpSeen[c.friendIdx] === 0) {
+          fpSeen[c.friendIdx] = 1;
+          grantsFpCount++;
+        }
+      }
+      return { sumFloors, sumGeo, maxDur, sumDur, sumVal, grantsFpCount };
+    };
+    if (anyBayTruncated || hitNodeLimit) {
+      const picks = bestPick.slice();
+      let curObj = evalPicksObj(picks);
+      let curCanon = buildCanonKey(picks);
+      const usedArr = new Uint8Array(G);
+      const remArr = new Int32Array(friendRemainArr);
+      for (const c of picks) {
+        for (let k = 0; k < c.len; k++) usedArr[c.gids[k]] = 1;
+        if (c.friendIdx >= 0) remArr[c.friendIdx]--;
+      }
+      const isBetterOrTieCanon = (candPicks, candObj) => {
+        const cmp = cmpPlanObj(candObj, curObj);
+        if (cmp > 0) return true;
+        if (cmp < 0) return false;
+        return buildCanonKey(candPicks) < curCanon;
+      };
+      for (let round = 0; round < 3; round++) {
+        let improved = false;
+        for (let i = 0; i < M; i++) {
+          for (let j = i + 1; j < M; j++) {
+            const ci = picks[i];
+            const cj = picks[j];
+            if (hasReleaseDep) {
+              if (!ci.gids.every((g) => canSlotUseGid(solveSlots[j].execOrder, g))) continue;
+              if (!cj.gids.every((g) => canSlotUseGid(solveSlots[i].execOrder, g))) continue;
+            }
+            const nextI = makeTeamCand(solveSlots[i].theme, cj.gids);
+            const nextJ = makeTeamCand(solveSlots[j].theme, ci.gids);
+            picks[i] = nextI;
+            picks[j] = nextJ;
+            const candObj = evalPicksObj(picks);
+            if (isBetterOrTieCanon(picks, candObj)) {
+              curObj = candObj;
+              curCanon = buildCanonKey(picks);
+              improved = true;
+            } else {
+              picks[i] = ci;
+              picks[j] = cj;
             }
           }
         }
+        for (let i = 0; i < M; i++) {
+          for (let j = i + 1; j < M; j++) {
+            const ci = picks[i];
+            const cj = picks[j];
+            for (let ai = 0; ai < ci.len; ai++) {
+              for (let bj = 0; bj < cj.len; bj++) {
+                const ga = ci.gids[ai];
+                const gb = cj.gids[bj];
+                if (hasReleaseDep && (!canSlotUseGid(solveSlots[i].execOrder, gb) || !canSlotUseGid(solveSlots[j].execOrder, ga))) {
+                  continue;
+                }
+                const nextGidsI = ci.gids.slice();
+                nextGidsI[ai] = gb;
+                const nextGidsJ = cj.gids.slice();
+                nextGidsJ[bj] = ga;
+                if (!isUgTripleLegal(rules, nextGidsI.map((g) => metas[g].mon)) || !isUgTripleLegal(rules, nextGidsJ.map((g) => metas[g].mon))) {
+                  continue;
+                }
+                const nextI = makeTeamCand(solveSlots[i].theme, nextGidsI);
+                const nextJ = makeTeamCand(solveSlots[j].theme, nextGidsJ);
+                picks[i] = nextI;
+                picks[j] = nextJ;
+                const candObj = evalPicksObj(picks);
+                if (isBetterOrTieCanon(picks, candObj)) {
+                  curObj = candObj;
+                  curCanon = buildCanonKey(picks);
+                  improved = true;
+                } else {
+                  picks[i] = ci;
+                  picks[j] = cj;
+                }
+              }
+            }
+          }
+        }
+        for (let i = 0; i < M; i++) {
+          const slot = solveSlots[i];
+          const candPool = [...bayTopOwn[i], ...bayTopFriends[i]];
+          for (let ciIdx = 0; ciIdx < candPool.length; ciIdx++) {
+            const candG = candPool[ciIdx];
+            if (usedArr[candG] !== 0) continue;
+            if (hasReleaseDep && !canSlotUseGid(slot.execOrder, candG)) continue;
+            const candFIdx = metas[candG].friendIdx;
+            const curC = picks[i];
+            for (let ai = 0; ai < curC.len; ai++) {
+              const oldG = curC.gids[ai];
+              const oldFIdx = metas[oldG].friendIdx;
+              if (candFIdx >= 0 && remArr[candFIdx] + (oldFIdx === candFIdx ? 1 : 0) <= 0) continue;
+              const nextGids = curC.gids.slice();
+              nextGids[ai] = candG;
+              if (!isUgTripleLegal(rules, nextGids.map((g) => metas[g].mon))) continue;
+              const nextC = makeTeamCand(slot.theme, nextGids);
+              picks[i] = nextC;
+              const candObj = evalPicksObj(picks);
+              if (isBetterOrTieCanon(picks, candObj)) {
+                usedArr[oldG] = 0;
+                usedArr[candG] = 1;
+                if (oldFIdx >= 0) remArr[oldFIdx]++;
+                if (candFIdx >= 0) remArr[candFIdx]--;
+                curObj = candObj;
+                curCanon = buildCanonKey(picks);
+                improved = true;
+                break;
+              } else {
+                picks[i] = curC;
+              }
+            }
+          }
+        }
+        if (!improved) break;
       }
-      if (!improved) break;
+      bestPick = picks;
     }
+    const teamByInputIdx = /* @__PURE__ */ new Map();
+    for (let i = 0; i < M; i++) {
+      teamByInputIdx.set(solveSlots[i].inputIdx, bestPick[i]);
+    }
+    const finalTeams = sendSlots.map(
+      (s) => (teamByInputIdx.get(s.inputIdx)?.gids ?? []).map((g) => metas[g].mon)
+    );
     const collectOnlyOrders = [...collectOnlyExecByBayIdx.values()].sort((a, b) => a - b);
     const segStarts = [0];
     for (let i = 1; i < sendSlots.length; i++) {
@@ -11179,7 +11852,10 @@
           if (u === v) continue;
           const sv = segSlots[v];
           const themeDep = Boolean(su.curTheme && sv.theme === su.curTheme && !(sv.st === "done" && sv.curTheme && su.theme === sv.curTheme));
-          const resDep = teams[lo + v].some((m) => m.uid && ownerDoneBayByUid.get(m.uid) === su.bayIdx);
+          const resDep = finalTeams[lo + v].some((m) => {
+            const g = m.uid ? gidByUid.get(m.uid) : void 0;
+            return g !== void 0 && metas[g].ownerDoneBay === su.bayIdx;
+          });
           if (themeDep || resDep) {
             adj[u].push(v);
             indeg[v]++;
@@ -11256,11 +11932,13 @@
     outState.allRoadConflictUids.clear();
     for (let i = 0; i < sendSlots.length; i++) {
       const slot = sendSlots[i];
-      const mons = teams[i].slice().sort((a, b) => (b.lent ? 1 : 0) - (a.lent ? 1 : 0));
-      const ev = evalSingleBay(slot.theme, mons);
+      const cand = teamByInputIdx.get(slot.inputIdx);
+      const mons = finalTeams[i].slice().sort((a, b) => (b.lent ? 1 : 0) - (a.lent ? 1 : 0));
       const members = mons.map((m) => {
         const uid = m.uid ?? String(m.id);
-        const fo = friendByUid.get(uid);
+        const g = gidByUid.get(uid);
+        const meta = g !== void 0 ? metas[g] : void 0;
+        const fo = meta?.friendOffer ?? null;
         const inRoad = !fo && roadSet.has(baseUidOf(uid));
         const grantsFp = Boolean(fo && fo.grantsFriendshipPoint && !outState.grantedFpSet.has(fo.friendId));
         return {
@@ -11270,7 +11948,7 @@
           shiny: Boolean(m.shiny),
           level: m.level,
           rank: rankOf(rules, m),
-          where: whereByUid.get(uid) ?? (fo ? "friendLend" : "box"),
+          where: meta?.where ?? (fo ? "friendLend" : "box"),
           ...fo ? {
             isLent: true,
             friendId: fo.friendId,
@@ -11290,7 +11968,7 @@
           outState.friendPlanCounts.set(m.friendId, (outState.friendPlanCounts.get(m.friendId) ?? 0) + 1);
           if (m.grantsFriendshipPoint) outState.grantedFpSet.add(m.friendId);
           const prev = outState.friendMeta.get(m.friendId) ?? { name: m.friendName ?? "", gain: 0, granted: false };
-          prev.gain += ev.fbGain;
+          prev.gain += cand.fbGain;
           prev.granted = prev.granted || Boolean(m.grantsFriendshipPoint);
           outState.friendMeta.set(m.friendId, prev);
         }
@@ -11301,7 +11979,7 @@
         ...orig,
         execOrder: slot.execOrder,
         team: members,
-        lootBonus: ev.lootBonus,
+        lootBonus: cand.lootBonus,
         hasRoadConflict: roadCheck.hasRoadConflict,
         roadConflictUids: roadCheck.roadConflictUids
       };
@@ -11873,6 +12551,7 @@
         };
         const collectedDoneBayIdxs = /* @__PURE__ */ new Set();
         let replayOrder = 0;
+        const pendingSendEntries = [];
         for (const cand of activeCandidates) {
           const { b, intendedMode } = cand;
           if (b.st === "done") {
@@ -11941,32 +12620,9 @@
             if (intendedMode === "collect_and_send" && sendsRemaining > 0) {
               sendsRemaining--;
               const sendTheme = b.next;
-              const solved = solveUndergroundTeamForTheme(rules, save, sendTheme, {
-                nowMs,
-                parisDay,
-                planMode,
-                friendOffers: opts.friendOffers,
-                excludeUids: usedAcrossPlan,
-                releaseDoneBayIdxs: collectedDoneBayIdxs,
-                extraFriendUsedCount: friendPlanCounts,
-                grantedFriendshipFriends: grantedFpSet,
-                allowFriendLend: opts.allowFriendLend,
-                _batchCache: batchCache
-              });
-              for (const m of solved.team) {
-                usedAcrossPlan.add(m.uid);
-                if (m.isLent && m.friendId) {
-                  friendPlanCounts.set(m.friendId, (friendPlanCounts.get(m.friendId) ?? 0) + 1);
-                  if (m.grantsFriendshipPoint) grantedFpSet.add(m.friendId);
-                  const prev = friendMeta.get(m.friendId) ?? { name: m.friendName ?? "", gain: 0, granted: false };
-                  prev.gain += solved.yieldEstimate.friendLootValueGain;
-                  prev.granted = prev.granted || Boolean(m.grantsFriendshipPoint);
-                  friendMeta.set(m.friendId, prev);
-                }
-              }
-              for (const u of solved.roadConflictUids) allRoadConflictUids.add(u);
               simState.occ[b.bayIdx] = sendTheme;
               simState.next[b.bayIdx] = null;
+              const inputIdx = bayInputs.length;
               bayInputs.push({
                 bay: b.bay,
                 bayIdx: b.bayIdx,
@@ -11974,11 +12630,12 @@
                 actionMode: "collect_and_send",
                 theme: sendTheme,
                 next: b.next,
-                execOrder: replayOrder++,
-                team: solved.team,
-                lootBonus: solved.lootBonus,
-                hasRoadConflict: solved.hasRoadConflict,
-                roadConflictUids: solved.roadConflictUids
+                execOrder: replayOrder++
+              });
+              pendingSendEntries.push({
+                inputIdx,
+                sendTheme,
+                releasedSnapshot: new Set(collectedDoneBayIdxs)
               });
             } else {
               bayInputs.push({
@@ -12031,32 +12688,9 @@
           if (intendedMode === "send_empty" && sendsRemaining > 0) {
             sendsRemaining--;
             const sendTheme = b.next;
-            const solved = solveUndergroundTeamForTheme(rules, save, sendTheme, {
-              nowMs,
-              parisDay,
-              planMode,
-              friendOffers: opts.friendOffers,
-              excludeUids: usedAcrossPlan,
-              releaseDoneBayIdxs: collectedDoneBayIdxs,
-              extraFriendUsedCount: friendPlanCounts,
-              grantedFriendshipFriends: grantedFpSet,
-              allowFriendLend: opts.allowFriendLend,
-              _batchCache: batchCache
-            });
-            for (const m of solved.team) {
-              usedAcrossPlan.add(m.uid);
-              if (m.isLent && m.friendId) {
-                friendPlanCounts.set(m.friendId, (friendPlanCounts.get(m.friendId) ?? 0) + 1);
-                if (m.grantsFriendshipPoint) grantedFpSet.add(m.friendId);
-                const prev = friendMeta.get(m.friendId) ?? { name: m.friendName ?? "", gain: 0, granted: false };
-                prev.gain += solved.yieldEstimate.friendLootValueGain;
-                prev.granted = prev.granted || Boolean(m.grantsFriendshipPoint);
-                friendMeta.set(m.friendId, prev);
-              }
-            }
-            for (const u of solved.roadConflictUids) allRoadConflictUids.add(u);
             simState.occ[b.bayIdx] = sendTheme;
             simState.next[b.bayIdx] = null;
+            const inputIdx = bayInputs.length;
             bayInputs.push({
               bay: b.bay,
               bayIdx: b.bayIdx,
@@ -12064,11 +12698,12 @@
               actionMode: "send_empty",
               theme: sendTheme,
               next: b.next,
-              execOrder: replayOrder++,
-              team: solved.team,
-              lootBonus: solved.lootBonus,
-              hasRoadConflict: solved.hasRoadConflict,
-              roadConflictUids: solved.roadConflictUids
+              execOrder: replayOrder++
+            });
+            pendingSendEntries.push({
+              inputIdx,
+              sendTheme,
+              releasedSnapshot: new Set(collectedDoneBayIdxs)
             });
           } else {
             bayInputs.push({
@@ -12082,23 +12717,59 @@
             });
           }
         }
-        optimizeMultiBayPlanForMode(
-          rules,
-          save,
-          nowMs,
-          parisDay,
-          planMode,
-          bayInputs,
-          parsedBays,
-          { ...opts, _batchCache: batchCache },
-          {
-            usedAcrossPlan,
-            friendPlanCounts,
-            grantedFpSet,
-            friendMeta,
-            allRoadConflictUids
+        if (pendingSendEntries.length === 1) {
+          const pe = pendingSendEntries[0];
+          const solved = solveUndergroundTeamForTheme(rules, save, pe.sendTheme, {
+            nowMs,
+            parisDay,
+            planMode,
+            friendOffers: opts.friendOffers,
+            excludeUids: usedAcrossPlan,
+            releaseDoneBayIdxs: pe.releasedSnapshot,
+            extraFriendUsedCount: friendPlanCounts,
+            grantedFriendshipFriends: grantedFpSet,
+            allowFriendLend: opts.allowFriendLend,
+            _batchCache: batchCache
+          });
+          for (const m of solved.team) {
+            usedAcrossPlan.add(m.uid);
+            if (m.isLent && m.friendId) {
+              friendPlanCounts.set(m.friendId, (friendPlanCounts.get(m.friendId) ?? 0) + 1);
+              if (m.grantsFriendshipPoint) grantedFpSet.add(m.friendId);
+              const prev = friendMeta.get(m.friendId) ?? { name: m.friendName ?? "", gain: 0, granted: false };
+              prev.gain += solved.yieldEstimate.friendLootValueGain;
+              prev.granted = prev.granted || Boolean(m.grantsFriendshipPoint);
+              friendMeta.set(m.friendId, prev);
+            }
           }
-        );
+          for (const u of solved.roadConflictUids) allRoadConflictUids.add(u);
+          const orig = bayInputs[pe.inputIdx];
+          bayInputs[pe.inputIdx] = {
+            ...orig,
+            team: solved.team,
+            lootBonus: solved.lootBonus,
+            hasRoadConflict: solved.hasRoadConflict,
+            roadConflictUids: solved.roadConflictUids
+          };
+        } else if (pendingSendEntries.length >= 2) {
+          optimizeMultiBayPlanForMode(
+            rules,
+            save,
+            nowMs,
+            parisDay,
+            planMode,
+            bayInputs,
+            parsedBays,
+            { ...opts, _batchCache: batchCache },
+            {
+              usedAcrossPlan,
+              friendPlanCounts,
+              grantedFpSet,
+              friendMeta,
+              allRoadConflictUids
+            }
+          );
+        }
       }
       if (sendsRemaining > 0) {
         const runningPreviewInputs = bayInputs.map((bi, idx) => {
@@ -12289,29 +12960,6 @@
   function sumGeodes(arr) {
     return arr[0] + arr[1] + arr[2] + arr[3] + arr[4];
   }
-  function isLegalTeam3(rules, mons) {
-    let megas = 0;
-    let b0 = null;
-    let b1 = null;
-    const len = mons.length;
-    for (let i = 0; i < len; i++) {
-      const m = mons[i];
-      if (isMegaId(rules, m.id)) {
-        if (++megas > 1) return false;
-      } else {
-        const bk = beingOf(rules, m);
-        if (bk) {
-          if (bk === b0 || bk === b1) return false;
-          if (b0 === null) b0 = bk;
-          else if (b1 === null) b1 = bk;
-        }
-      }
-      for (let j = i + 1; j < len; j++) {
-        if (teamApart(rules, m.id, mons[j].id)) return false;
-      }
-    }
-    return true;
-  }
   function fastThemeAffinity(rules, id, themeTypeIds, themeTypes) {
     const dex = rules.dex[id];
     if (!dex) return 0;
@@ -12363,7 +13011,7 @@
   function adviseFriendLendTargets(save, rules, opts = {}) {
     const friendshipLevel = opts.friendshipLevel === 1 || opts.friendshipLevel === 2 || opts.friendshipLevel === 3 || opts.friendshipLevel === 4 ? opts.friendshipLevel : 4;
     const themes = getUndergroundThemeKeys(rules);
-    const dynamicMaxStage1Cap = Math.max(MAX_STAGE1_CAP, themes.length * 6 + 15);
+    const dynamicMaxStage1Cap = themes.length <= 6 ? MAX_STAGE1_CAP : Math.max(MAX_STAGE1_CAP, themes.length * 5 + 15);
     const topN = Math.max(1, Math.min(45, Math.floor(opts.topN ?? 15)));
     const stage1Cap = Math.max(6, Math.min(dynamicMaxStage1Cap, Math.floor(opts.stage1Cap ?? dynamicMaxStage1Cap)));
     const includeShinyRaidGap = opts.includeShinyRaidGap !== false;
@@ -12373,72 +13021,190 @@
     const perDayQuota = capacity.perDay;
     const friendDailyCap = rules.friendsConfig.MAX || 3;
     const teamSize = Number(rules.config.UNDERGROUND.TEAM ?? 3);
-    const ugUnder = save?.under;
-    const bestFloor = Math.max(
-      0,
-      Math.floor(Math.max(Number(ugUnder?.top ?? 0) || 0, Number(ugUnder?.best ?? 0) || 0))
+    const megaOpen = resolveUgMegaOpen(rules, save);
+    const modeTable = buildUgModeFloorTable(rules, save, megaOpen, "balanced");
+    const maxFloors = modeTable.maxFloors;
+    const linkTo = save?.link?.to;
+    const rawPool = getAvailablePool(save, rules, { includeUnderground: true, includePension: false }).filter(
+      (p) => p.mon.uid && !(linkTo && p.mon.reg === linkTo)
     );
-    const ugCfg = rules.config.UNDERGROUND;
-    const startFloors = ugCfg.FROM ?? ugCfg.START_FLOORS ?? [25, 50, 75, 100, 150];
-    let startFloor = 1;
-    for (const sf of startFloors) {
-      if (bestFloor >= sf && sf > startFloor) startFloor = sf;
+    const domMap = /* @__PURE__ */ new Map();
+    for (let i = 0; i < rawPool.length; i++) {
+      const m = rawPool[i].mon;
+      const tKey = m.taste ? JSON.stringify(m.taste) : "";
+      const bKey = m.ban && m.ban.length > 0 ? m.ban.join(",") : "";
+      const dk = `${m.id}|${m.shiny ? 1 : 0}|${m.sb ?? ""}|${tKey}|${bKey}`;
+      const prev = domMap.get(dk);
+      if (!prev) {
+        domMap.set(dk, m);
+      } else {
+        const rCur = m.rank ?? 0;
+        const rPrev = prev.rank ?? 0;
+        if (rCur > rPrev || rCur === rPrev && (m.level > prev.level || m.level === prev.level && (m.uid ?? "") < (prev.uid ?? ""))) {
+          domMap.set(dk, m);
+        }
+      }
     }
-    const rawPool = getAvailablePool(save, rules, { includeUnderground: true, includePension: false });
-    const dedupOwn = /* @__PURE__ */ new Map();
-    for (const p of rawPool) {
-      const m = p.mon;
-      if (!m.uid) continue;
-      const k = `${m.id}|${m.shiny ? 1 : 0}|${m.rank ?? 0}`;
-      const prev = dedupOwn.get(k);
-      if (!prev || m.level > prev.level) dedupOwn.set(k, m);
-    }
-    const ownDedupList = Array.from(dedupOwn.values());
+    const ownMons = Array.from(domMap.values());
     const mineSet = /* @__PURE__ */ new Set();
-    for (const m of ownDedupList) if (m.uid) mineSet.add(m.uid);
+    for (const m of ownMons) if (m.uid) mineSet.add(m.uid);
     const dexBonus = buildDexBonusMap(save, rules);
+    const batchCache = {
+      dexBonus,
+      themeScores: /* @__PURE__ */ new Map()
+    };
+    markScoringImmutableBatch(batchCache);
     const ctx = {
       capLevel: null,
       fightTier: 0,
       hpBoost: rules.config.HP_BOOST,
       mine: mineSet,
       dexBonus,
-      mons: ownDedupList
+      mons: ownMons
     };
-    const ownRankedPairs = ownDedupList.map((m) => {
-      const st = statsOf(rules, m, true, ctx);
-      const pwr = st.hp * 0.9 + Math.max(st.atk, st.spa) * 1.5 + (st.def + st.spd) * 0.8 + st.spe * 0.9;
-      return { m, st, pwr };
-    }).sort((a, b) => b.pwr - a.pwr).slice(0, 42);
-    const ownRanked = ownRankedPairs.map((x) => x.m);
-    const ownStatsByUid = /* @__PURE__ */ new Map();
-    for (const x of ownRankedPairs) if (x.m.uid) ownStatsByUid.set(x.m.uid, x.st);
-    const baselineByTheme = /* @__PURE__ */ new Map();
-    for (const th of themes) {
-      const scored = ownRanked.map((m) => ({ m, sc: scoreMonForUndergroundTheme(rules, m, th, ctx) })).sort((a, b) => b.sc - a.sc);
-      const picked = [];
-      const pickedScores = [];
-      let baseTeamScore = 0;
-      for (let i = 0; i < scored.length && picked.length < teamSize; i++) {
-        const cand = scored[i];
-        if (isLegalTeam3(rules, [...picked, cand.m])) {
-          picked.push(cand.m);
-          pickedScores.push(cand.sc);
-          baseTeamScore += cand.sc;
+    const canPair = (a, b) => {
+      if (a.uid === b.uid) return false;
+      if (a.isMega && b.isMega) return false;
+      if (a.beingKey && b.beingKey && a.beingKey === b.beingKey) return false;
+      if (teamApart(rules, a.mon.id, b.mon.id)) return false;
+      return true;
+    };
+    const pickBestLegal = (list, count, seedMons = []) => {
+      const picked = [...seedMons];
+      for (let i = 0; i < list.length && picked.length < count; i++) {
+        const m = list[i].mon;
+        if (isUgTripleLegal(rules, [...picked, m])) {
+          picked.push(m);
         }
       }
-      const yieldEst = estimateUndergroundRunYield(rules, picked, th, {
+      return picked;
+    };
+    const evalTeamFast = (mons, themeKey, lootBonus) => {
+      if (mons.length === 0) return { fl: 0, totalVal: 0 };
+      const fl = estimateTeamFloorsCached(rules, mons, themeKey, ctx, 1, maxFloors, batchCache);
+      const baseVal = modeTable.bestBaseVal[fl] ?? 0;
+      const fbGain = lootBonus > 0 ? Math.round(((modeTable.bestMoney[fl] ?? 0) + (modeTable.bestShards[fl] ?? 0) * SHARD_VALUE_WEIGHT) * lootBonus) : 0;
+      return { fl, totalVal: baseVal + fbGain };
+    };
+    const isFastMetricBetter = (cand, cur) => cand.totalVal > cur.totalVal + 0.5 || Math.abs(cand.totalVal - cur.totalVal) <= 0.5 && cand.fl > cur.fl;
+    const evalTeamFull = (mons, themeKey, lootBonus) => {
+      const baseFl = estimateTeamFloorsCached(rules, mons, themeKey, ctx, 1, maxFloors, batchCache);
+      const sf = mons.length > 0 ? modeTable.bestStartFloor[baseFl] || 1 : 1;
+      return estimateUndergroundRunYield(rules, mons, themeKey, {
         ctx,
-        startFloor,
-        lootBonus: 0,
-        teamScore: baseTeamScore
+        startFloor: sf,
+        lootBonus,
+        megaOpen,
+        batchCache
       });
-      baselineByTheme.set(th, { team: picked, yieldEst, memberScores: pickedScores });
+    };
+    const ownWithPower = ownMons.map((mon) => ({
+      mon,
+      uid: mon.uid ?? String(mon.id),
+      basePower: getMonBasePowerCached(rules, mon, ctx, batchCache)
+    }));
+    const byPowerAll = ownWithPower.slice().sort((a, b) => b.basePower - a.basePower || a.uid.localeCompare(b.uid));
+    const baselineByTheme = /* @__PURE__ */ new Map();
+    for (const th of themes) {
+      const preOwn = ownWithPower.map((x) => ({
+        mon: x.mon,
+        uid: x.uid,
+        basePower: x.basePower,
+        score: scoreMonCached(rules, x.mon, th, ctx, batchCache)
+      }));
+      const byScalar = preOwn.slice().sort((a, b) => b.score - a.score || a.uid.localeCompare(b.uid));
+      const mergedOwnMap = /* @__PURE__ */ new Map();
+      for (let i = 0; i < Math.min(18, byScalar.length); i++) {
+        const x = byScalar[i];
+        mergedOwnMap.set(x.uid, x);
+      }
+      for (let i = 0; i < Math.min(24, byPowerAll.length); i++) {
+        const bp = byPowerAll[i];
+        if (!mergedOwnMap.has(bp.uid)) {
+          mergedOwnMap.set(bp.uid, {
+            mon: bp.mon,
+            uid: bp.uid,
+            basePower: bp.basePower,
+            score: scoreMonCached(rules, bp.mon, th, ctx, batchCache)
+          });
+        }
+      }
+      const enrichedOwn = [];
+      for (const item of mergedOwnMap.values()) {
+        const mu = getUgMonThemeMatchupCached(rules, item.mon, th, ctx, batchCache);
+        const mega = isMegaId(rules, item.mon.id);
+        enrichedOwn.push({
+          mon: item.mon,
+          uid: item.uid,
+          score: item.score,
+          basePower: item.basePower,
+          soloAnaF: mu?.soloAnaF ?? 1,
+          isMega: mega,
+          beingKey: mega ? null : beingOf(rules, item.mon)
+        });
+      }
+      enrichedOwn.sort((a, b) => b.soloAnaF - a.soloAnaF || b.score - a.score || a.uid.localeCompare(b.uid));
+      const ownPool = enrichedOwn.slice(0, 14);
+      const ownPoolUidSet = new Set(ownPool.map((x) => x.uid));
+      for (let i = 0; i < Math.min(2, byScalar.length); i++) {
+        const hit = enrichedOwn.find((x) => x.uid === byScalar[i].uid);
+        if (hit && !ownPoolUidSet.has(hit.uid)) {
+          ownPool.push(hit);
+          ownPoolUidSet.add(hit.uid);
+        }
+      }
+      let ownOnlyMons = [];
+      let ownOnlyMetric = null;
+      if (teamSize === 3 && ownPool.length >= 3) {
+        const n = ownPool.length;
+        for (let i = 0; i < n - 2; i++) {
+          const a = ownPool[i];
+          for (let j = i + 1; j < n - 1; j++) {
+            const b = ownPool[j];
+            if (!canPair(a, b)) continue;
+            const hasMegaAB = a.isMega || b.isMega;
+            for (let k = j + 1; k < n; k++) {
+              const c = ownPool[k];
+              if (hasMegaAB && c.isMega) continue;
+              if (!canPair(a, c) || !canPair(b, c)) continue;
+              const triple = [a.mon, b.mon, c.mon];
+              const m = evalTeamFast(triple, th, 0);
+              if (!ownOnlyMetric || isFastMetricBetter(m, ownOnlyMetric)) {
+                ownOnlyMetric = m;
+                ownOnlyMons = triple;
+              }
+            }
+          }
+        }
+      }
+      if (ownOnlyMons.length === 0) {
+        ownOnlyMons = pickBestLegal(ownPool, teamSize);
+        ownOnlyMetric = evalTeamFast(ownOnlyMons, th, 0);
+      }
+      const ownOnlyYield = evalTeamFull(ownOnlyMons, th, 0);
+      const ownSub = ownPool.slice(0, 10);
+      const ownPairs = [];
+      for (let i = 0; i < ownSub.length - 1; i++) {
+        const a = ownSub[i];
+        for (let j = i + 1; j < ownSub.length; j++) {
+          const b = ownSub[j];
+          if (!canPair(a, b)) continue;
+          ownPairs.push({ a, b, hasMega: a.isMega || b.isMega });
+        }
+      }
+      baselineByTheme.set(th, {
+        theme: th,
+        ownPool,
+        ownPairs,
+        ownOnlyMons,
+        ownOnlyMetric,
+        ownOnlyYield
+      });
     }
     const themeValues = themes.map((th) => ({
       theme: th,
-      val: baselineByTheme.get(th)?.yieldEst.totalValue ?? 0,
-      floors: baselineByTheme.get(th)?.yieldEst.estFloors ?? 0
+      val: baselineByTheme.get(th)?.ownOnlyYield.totalValue ?? 0,
+      floors: baselineByTheme.get(th)?.ownOnlyYield.estFloors ?? 0
     }));
     const avgThemeVal = themeValues.reduce((s, x) => s + x.val, 0) / Math.max(1, themeValues.length);
     const sortedByWeak = themeValues.slice().sort((a, b) => a.val - b.val || a.floors - b.floors);
@@ -12451,10 +13217,10 @@
       return {
         theme: th,
         themeZh: THEME_ZH[th] ?? th,
-        estFloors: b.yieldEst.estFloors,
-        totalValue: b.yieldEst.totalValue,
+        estFloors: b.ownOnlyYield.estFloors,
+        totalValue: b.ownOnlyYield.totalValue,
         isWeakTheme: weakThemeSet.has(th),
-        team: b.team.map((m) => ({
+        team: b.ownOnlyMons.map((m) => ({
           uid: m.uid ?? String(m.id),
           id: m.id,
           name: zhMonName(rules, m.id),
@@ -12465,10 +13231,9 @@
       };
     });
     const raidGapTypes = [];
-    const raidGapSet = /* @__PURE__ */ new Set();
     const singleTypeArg = [""];
     if (includeShinyRaidGap) {
-      const raidCore = ownRanked.slice(0, 16);
+      const raidCore = byPowerAll.slice(0, 16).map((x) => x.mon);
       const typeScores = [];
       for (const defType of ALL_TYPES_18) {
         singleTypeArg[0] = defType;
@@ -12476,7 +13241,7 @@
         for (const m of raidCore) {
           const d = rules.dex[m.id];
           if (!d) continue;
-          const st = m.uid && ownStatsByUid.get(m.uid) || statsOf(rules, m, true, ctx);
+          const st = statsOf(rules, m, true, ctx);
           const mv = bestMoveAgainst(rules, m, singleTypeArg, ctx);
           const offStat = mv.cat === "phys" ? st.atk : st.spa;
           const stab = d.types.includes(mv.type) ? 1.5 : 1;
@@ -12492,7 +13257,6 @@
         const ts = typeScores[i];
         if (i < 3 || ts.bestOff < medianOff * 0.85) {
           raidGapTypes.push(ts.type);
-          raidGapSet.add(ts.type);
         }
       }
     }
@@ -12561,25 +13325,33 @@
           }
         }
       }
+      const s = dex.stats;
+      const bst = s.hp + s.atk + s.def + s.spa + s.spd + s.spe;
       const overallScore = bestThemeSc * 0.65 + weakBoostSc * 0.35 + raidAffinity * 0.25;
       stage1Pool.push({
         id,
         originRegion,
         regionUnlocked,
         themeScores,
+        bst,
         raidAffinity,
         overallScore
       });
     }
     const prunedMap = /* @__PURE__ */ new Map();
+    const topByBst = stage1Pool.slice().sort((a, b) => b.bst - a.bst || b.overallScore - a.overallScore || a.id - b.id).slice(0, 10);
+    for (const c of topByBst) {
+      if (prunedMap.size >= stage1Cap) break;
+      prunedMap.set(c.id, c);
+    }
     for (const th of themes) {
-      const topForTheme = stage1Pool.slice().sort((a, b) => (b.themeScores[th] ?? 0) - (a.themeScores[th] ?? 0)).slice(0, 6);
+      const topForTheme = stage1Pool.slice().sort((a, b) => (b.themeScores[th] ?? 0) - (a.themeScores[th] ?? 0) || a.id - b.id).slice(0, 5);
       for (const c of topForTheme) {
         if (prunedMap.size >= stage1Cap) break;
         prunedMap.set(c.id, c);
       }
     }
-    const topOverall = stage1Pool.slice().sort((a, b) => b.overallScore - a.overallScore).slice(0, 14);
+    const topOverall = stage1Pool.slice().sort((a, b) => b.overallScore - a.overallScore || a.id - b.id).slice(0, 14);
     for (const c of topOverall) {
       if (prunedMap.size >= stage1Cap) break;
       prunedMap.set(c.id, c);
@@ -12590,43 +13362,112 @@
     const lootBonusSelected = getFriendLootBonus(friendshipLevel, rules);
     const maxLv = rules.config.MAX_LEVEL || 100;
     const maxRank = rules.config.UNDERGROUND.RANK_MAX || 5;
-    const expectedRunsPerThemePerDay = perDayQuota / themes.length;
-    const evalLevelYield = (lv, fb, baseY, newTeam, theme, dailyUses, teamScore, precomputed) => {
-      const withY = precomputed ?? estimateUndergroundRunYield(rules, newTeam, theme, {
-        ctx,
-        startFloor,
-        lootBonus: fb,
-        teamScore
-      });
-      const singleRunMoneyGain = Math.max(0, Math.round(withY.estMoney - baseY.estMoney));
-      const singleRunShardsGain = Math.max(0, Number((withY.estShards - baseY.estShards).toFixed(2)));
-      const singleRunGeodesGain = Number((sumGeodes(withY.estGeodes) - sumGeodes(baseY.estGeodes)).toFixed(4));
-      const singleRunValueGain = Math.max(0, Math.round(withY.totalValue - baseY.totalValue));
-      const dailyMoneyGain = Math.round(singleRunMoneyGain * dailyUses);
-      const dailyShardsGain = Number((singleRunShardsGain * dailyUses).toFixed(2));
-      const dailyGeodesGain = Number((singleRunGeodesGain * dailyUses).toFixed(3));
-      const dailyValueGain = Math.round(singleRunValueGain * dailyUses);
-      const dailyBaseVal = Math.max(1, baseY.totalValue * dailyUses);
-      const dailyNetGainPct = Number((dailyValueGain / dailyBaseVal * 100).toFixed(1));
-      return {
-        friendshipLevel: lv,
-        lootBonus: fb,
-        lootBonusPct: Math.round(fb * 100),
-        singleRunMoneyGain,
-        singleRunShardsGain,
-        singleRunGeodesGain,
-        singleRunValueGain,
-        dailyMoneyGain,
-        dailyShardsGain,
-        dailyGeodesGain,
-        dailyValueGain,
-        dailyNetGainPct
-      };
-    };
+    const expectedRunsPerThemePerDay = perDayQuota / Math.max(1, themes.length);
+    const dailyUsesCap = Math.min(friendDailyCap, perDayQuota);
     const rawRecs = [];
     const maxSbPct = Math.round(((rules.config.SHINY_DEX?.MAX ?? 0.2) || 0.2) * 100);
     const assumedSb = typeof opts.assumedSb === "number" && Number.isFinite(opts.assumedSb) && opts.assumedSb >= 0 ? Math.min(maxSbPct, opts.assumedSb) : Math.round(maxSbPct * 0.7);
     const tasteMaxVal = rules.config.TASTES?.MAX ?? 50;
+    const aggregateLevelYield = (lv, fb, themeRuns) => {
+      const positiveThemes = [];
+      for (let i = 0; i < themeRuns.length; i++) {
+        const tr = themeRuns[i];
+        const fastBaseVal = modeTable.bestBaseVal[tr.bestBaseFl] ?? 0;
+        const fastFbGain = fb > 0 ? Math.round(
+          ((modeTable.bestMoney[tr.bestBaseFl] ?? 0) + (modeTable.bestShards[tr.bestBaseFl] ?? 0) * SHARD_VALUE_WEIGHT) * fb
+        ) : 0;
+        const fastMetric = { fl: tr.bestBaseFl, totalVal: fastBaseVal + fastFbGain };
+        if (!isFastMetricBetter(fastMetric, tr.ownOnlyMetric)) continue;
+        const fbMult = 1 + fb;
+        const withEstMoney = Math.round(tr.rawBaseMoney * fbMult);
+        const withEstShards = Number((tr.rawBaseShards * fbMult).toFixed(2));
+        const fbBoostedGain = fb > 0 ? Math.round((tr.rawBaseMoney + tr.rawBaseShards * SHARD_VALUE_WEIGHT) * fb) : 0;
+        const withTotalValue = tr.baseTotalValue + fbBoostedGain;
+        const singleValGain = withTotalValue - tr.baseY.totalValue;
+        if (singleValGain <= 0) continue;
+        const singleMoneyGain = Math.max(0, Math.round(withEstMoney - tr.baseY.estMoney));
+        const singleShardsGain = Math.max(0, Number((withEstShards - tr.baseY.estShards).toFixed(2)));
+        positiveThemes.push({
+          theme: tr.theme,
+          singleMoneyGain,
+          singleShardsGain,
+          singleGeodesGain: tr.geodesGain,
+          singleValGain,
+          baseVal: tr.baseY.totalValue,
+          floorGain: tr.floorGain,
+          baseFloors: tr.baseY.estFloors,
+          withFloors: tr.withEstFloors,
+          replaced: tr.replaced
+        });
+      }
+      positiveThemes.sort(
+        (a, b) => b.singleValGain - a.singleValGain || b.floorGain - a.floorGain || a.theme.localeCompare(b.theme)
+      );
+      if (positiveThemes.length === 0) {
+        return {
+          yieldObj: {
+            friendshipLevel: lv,
+            lootBonus: fb,
+            lootBonusPct: Math.round(fb * 100),
+            singleRunMoneyGain: 0,
+            singleRunShardsGain: 0,
+            singleRunGeodesGain: 0,
+            singleRunValueGain: 0,
+            dailyMoneyGain: 0,
+            dailyShardsGain: 0,
+            dailyGeodesGain: 0,
+            dailyValueGain: 0,
+            dailyNetGainPct: 0
+          },
+          positiveThemes,
+          totalDailyUses: 0,
+          weakWeightedDailyValueGain: 0
+        };
+      }
+      let remCap = dailyUsesCap;
+      let totalDailyUses = 0;
+      let sumMoney = 0;
+      let sumShards = 0;
+      let sumGeodesVal = 0;
+      let sumValue = 0;
+      let sumBaseVal = 0;
+      let weakWeightedValue = 0;
+      for (let i = 0; i < positiveThemes.length && remCap > 1e-9; i++) {
+        const e = positiveThemes[i];
+        const u = Math.min(expectedRunsPerThemePerDay, remCap);
+        remCap -= u;
+        totalDailyUses += u;
+        sumMoney += u * e.singleMoneyGain;
+        sumShards += u * e.singleShardsGain;
+        sumGeodesVal += u * e.singleGeodesGain;
+        sumValue += u * e.singleValGain;
+        sumBaseVal += u * e.baseVal;
+        const wMult = weakThemeSet.has(e.theme) ? 1.08 : 1;
+        weakWeightedValue += u * e.singleValGain * wMult;
+      }
+      const best = positiveThemes[0];
+      const dailyValueGain = Math.round(sumValue);
+      const dailyBaseVal = Math.max(1, sumBaseVal);
+      return {
+        yieldObj: {
+          friendshipLevel: lv,
+          lootBonus: fb,
+          lootBonusPct: Math.round(fb * 100),
+          singleRunMoneyGain: best.singleMoneyGain,
+          singleRunShardsGain: best.singleShardsGain,
+          singleRunGeodesGain: best.singleGeodesGain,
+          singleRunValueGain: Math.round(best.singleValGain),
+          dailyMoneyGain: Math.round(sumMoney),
+          dailyShardsGain: Number(sumShards.toFixed(2)),
+          dailyGeodesGain: Number(sumGeodesVal.toFixed(3)),
+          dailyValueGain,
+          dailyNetGainPct: Number((dailyValueGain / dailyBaseVal * 100).toFixed(1))
+        },
+        positiveThemes,
+        totalDailyUses,
+        weakWeightedDailyValueGain: weakWeightedValue
+      };
+    };
     for (const cand of stage1Candidates) {
       const dex = rules.dex[cand.id];
       const mainAtkKey = dex.stats.atk >= dex.stats.spa ? "atk" : "spa";
@@ -12645,88 +13486,109 @@
         },
         lent: { from: "advisor", name: "好友", u: String(cand.id) }
       };
-      const themeEvals = [];
-      for (const th of themes) {
+      const candIsMega = isMegaId(rules, cand.id);
+      const candBeing = candIsMega ? null : beingOf(rules, virtualMon);
+      const candCanPairWith = (own) => {
+        if (candIsMega && own.isMega) return false;
+        if (candBeing && own.beingKey && candBeing === own.beingKey) return false;
+        if (teamApart(rules, cand.id, own.mon.id)) return false;
+        return true;
+      };
+      const themeRuns = [];
+      for (let ti = 0; ti < themes.length; ti++) {
+        const th = themes[ti];
         const base = baselineByTheme.get(th);
-        const baseTeam = base.team;
-        const ms = base.memberScores;
-        const candSc = scoreMonForUndergroundTheme(rules, virtualMon, th, ctx);
-        let bestSwapTeam = null;
-        let bestTeamScore = 0;
-        let bestReplaced = null;
-        let bestWithY = null;
-        if (baseTeam.length < teamSize) {
-          const appended = [...baseTeam, virtualMon];
-          if (isLegalTeam3(rules, appended)) {
-            let ts = 0;
-            for (let k = 0; k < ms.length; k++) ts += ms[k];
-            ts += candSc;
-            bestSwapTeam = appended;
-            bestTeamScore = ts;
-            bestReplaced = null;
-            bestWithY = estimateUndergroundRunYield(rules, appended, th, {
-              ctx,
-              startFloor,
-              lootBonus: lootBonusSelected,
-              teamScore: ts
-            });
-          }
-        } else {
-          for (let slot = 0; slot < baseTeam.length; slot++) {
-            const nextTeam = baseTeam.slice();
-            nextTeam[slot] = virtualMon;
-            if (!isLegalTeam3(rules, nextTeam)) continue;
-            let ts = 0;
-            for (let k = 0; k < baseTeam.length; k++) {
-              ts += k === slot ? candSc : ms[k];
-            }
-            const y = estimateUndergroundRunYield(rules, nextTeam, th, {
-              ctx,
-              startFloor,
-              lootBonus: lootBonusSelected,
-              teamScore: ts
-            });
-            if (!bestWithY || y.totalValue > bestWithY.totalValue) {
-              bestWithY = y;
-              bestSwapTeam = nextTeam;
-              bestTeamScore = ts;
-              bestReplaced = baseTeam[slot];
+        const minTeamLen = Math.min(teamSize, base.ownOnlyMons.length);
+        let bestTeam = null;
+        let bestBaseFl = -1;
+        if (teamSize === 3 && base.ownPairs.length > 0) {
+          const pairs = base.ownPairs;
+          for (let pi = 0; pi < pairs.length; pi++) {
+            const p = pairs[pi];
+            if (candIsMega && p.hasMega) continue;
+            if (!candCanPairWith(p.a) || !candCanPairWith(p.b)) continue;
+            const triple = [virtualMon, p.a.mon, p.b.mon];
+            const fl = estimateTeamFloorsCached(rules, triple, th, ctx, 1, maxFloors, batchCache);
+            if (fl > bestBaseFl) {
+              bestBaseFl = fl;
+              bestTeam = triple;
             }
           }
         }
-        if (bestSwapTeam && bestWithY) {
-          themeEvals.push({
-            theme: th,
-            baseY: base.yieldEst,
-            bestTeam: bestSwapTeam,
-            bestTeamScore,
-            replaced: bestReplaced,
-            withYSelected: bestWithY,
-            singleValGain: bestWithY.totalValue - base.yieldEst.totalValue,
-            floorGain: bestWithY.estFloors - base.yieldEst.estFloors
-          });
+        if (!bestTeam) {
+          const fallback = pickBestLegal(base.ownPool, teamSize, [virtualMon]);
+          if (fallback.length >= minTeamLen) {
+            bestTeam = fallback;
+            bestBaseFl = estimateTeamFloorsCached(rules, fallback, th, ctx, 1, maxFloors, batchCache);
+          }
         }
+        if (!bestTeam || bestBaseFl < 0) continue;
+        const maxFb = Math.max(lootBonusL4, lootBonusSelected);
+        const maxFastVal = (modeTable.bestBaseVal[bestBaseFl] ?? 0) + (maxFb > 0 ? Math.round(
+          ((modeTable.bestMoney[bestBaseFl] ?? 0) + (modeTable.bestShards[bestBaseFl] ?? 0) * SHARD_VALUE_WEIGHT) * maxFb
+        ) : 0);
+        if (!isFastMetricBetter({ fl: bestBaseFl, totalVal: maxFastVal }, base.ownOnlyMetric)) {
+          continue;
+        }
+        const withStartFloor = modeTable.bestStartFloor[bestBaseFl] || 1;
+        const withEstFloors = estimateTeamFloorsCached(
+          rules,
+          bestTeam,
+          th,
+          ctx,
+          withStartFloor,
+          maxFloors,
+          batchCache
+        );
+        const prefix = getUgYieldPrefixTable(rules, withStartFloor, megaOpen);
+        const rawBaseMoney = prefix.money[withEstFloors] ?? 0;
+        const rawBaseShards = prefix.shards[withEstFloors] ?? 0;
+        const gOff = withEstFloors * 5;
+        const withGeodes = [
+          Number((prefix.geodes[gOff] ?? 0).toFixed(4)),
+          Number((prefix.geodes[gOff + 1] ?? 0).toFixed(4)),
+          Number((prefix.geodes[gOff + 2] ?? 0).toFixed(4)),
+          Number((prefix.geodes[gOff + 3] ?? 0).toFixed(4)),
+          Number((prefix.geodes[gOff + 4] ?? 0).toFixed(4))
+        ];
+        const baseTotalValue = prefix.table[withEstFloors] ?? 0;
+        const geodesGain = Number((sumGeodes(withGeodes) - sumGeodes(base.ownOnlyYield.estGeodes)).toFixed(4));
+        const floorGain = withEstFloors - base.ownOnlyYield.estFloors;
+        const nextUids = new Set(bestTeam.map((m) => m.uid));
+        let replaced = null;
+        for (let oi = base.ownOnlyMons.length - 1; oi >= 0; oi--) {
+          const om = base.ownOnlyMons[oi];
+          if (!nextUids.has(om.uid)) {
+            replaced = om;
+            break;
+          }
+        }
+        themeRuns.push({
+          theme: th,
+          bestTeam,
+          bestBaseFl,
+          replaced,
+          baseY: base.ownOnlyYield,
+          withStartFloor,
+          withEstFloors,
+          rawBaseMoney,
+          rawBaseShards,
+          baseTotalValue,
+          geodesGain,
+          floorGain,
+          ownOnlyMetric: base.ownOnlyMetric
+        });
       }
-      if (themeEvals.length === 0) continue;
-      themeEvals.sort((a, b) => b.singleValGain - a.singleValGain || b.floorGain - a.floorGain);
-      const best = themeEvals[0];
-      const second = themeEvals[1] ?? null;
-      const strongThemesCount = themeEvals.filter((e) => e.singleValGain >= best.singleValGain * 0.72).length;
-      const expectedDailyUses = Number(
-        Math.min(friendDailyCap, Math.max(1, expectedRunsPerThemePerDay * Math.min(2, Math.max(1, strongThemesCount)))).toFixed(2)
-      );
-      const selectedLevelYield = evalLevelYield(
-        friendshipLevel,
-        lootBonusSelected,
-        best.baseY,
-        best.bestTeam,
-        best.theme,
-        expectedDailyUses,
-        best.bestTeamScore,
-        best.withYSelected
-      );
-      const level1Yield = friendshipLevel === 1 ? selectedLevelYield : evalLevelYield(1, lootBonusL1, best.baseY, best.bestTeam, best.theme, expectedDailyUses, best.bestTeamScore);
-      const level4Yield = friendshipLevel === 4 ? selectedLevelYield : evalLevelYield(4, lootBonusL4, best.baseY, best.bestTeam, best.theme, expectedDailyUses, best.bestTeamScore);
+      if (themeRuns.length === 0) continue;
+      const selectedAgg = aggregateLevelYield(friendshipLevel, lootBonusSelected, themeRuns);
+      if (selectedAgg.positiveThemes.length === 0 || selectedAgg.yieldObj.dailyValueGain <= 0) {
+        continue;
+      }
+      const level1Agg = friendshipLevel === 1 ? selectedAgg : aggregateLevelYield(1, lootBonusL1, themeRuns);
+      const level4Agg = friendshipLevel === 4 ? selectedAgg : aggregateLevelYield(4, lootBonusL4, themeRuns);
+      const best = selectedAgg.positiveThemes[0];
+      const second = selectedAgg.positiveThemes[1] ?? null;
+      const expectedDailyUses = Number(selectedAgg.totalDailyUses.toFixed(2));
       const coveredGapTypes = [];
       if (includeShinyRaidGap && raidGapTypes.length > 0) {
         for (const gapTp of raidGapTypes) {
@@ -12737,8 +13599,7 @@
         }
       }
       const raidGapBonusValue = coveredGapTypes.length * 12e3;
-      const weakBonus = weakThemeSet.has(best.theme) ? 1.08 : 1;
-      const totalRankingScore = Math.round(selectedLevelYield.dailyValueGain * weakBonus + raidGapBonusValue);
+      const totalRankingScore = Math.round(selectedAgg.weakWeightedDailyValueGain + raidGapBonusValue);
       const replacesMember = best.replaced ? {
         uid: best.replaced.uid ?? String(best.replaced.id),
         id: best.replaced.id,
@@ -12753,7 +13614,7 @@
       const swapPart = replacesMember ? `能替下你现有的 ${replacesMember.name}${replacesMember.shiny ? "✦" : ""}（${replacesMember.rank} 阶）` : "可直接补齐通道主力空位";
       const floorPart = best.floorGain > 0 ? `，多推进约 ${best.floorGain} 层` : "";
       const gapPart = coveredGapTypes.length > 0 ? `；还能补上异色团较缺的${coveredGapTypes.slice(0, 2).map((t) => TYPE_ZH[t] ?? t).join("/")}系克制输出` : "";
-      const reason = `借 5 阶闪光 ${name} 去「${bestThemeZh}」通道，${swapPart}${floorPart}。1 级初识（战利品加成 ${level1Yield.lootBonusPct}%）每天约多拿 ${level1Yield.dailyMoneyGain} 金币 / ${level1Yield.dailyShardsGain} 碎片，满 4 级亲密（战利品加成 ${level4Yield.lootBonusPct}%）每天约多拿 ${level4Yield.dailyMoneyGain} 金币 / ${level4Yield.dailyShardsGain} 碎片${gapPart}。`;
+      const reason = `借 5 阶闪光 ${name} 去「${bestThemeZh}」通道，${swapPart}${floorPart}。1 级初识（战利品加成 ${level1Agg.yieldObj.lootBonusPct}%）每天约多拿 ${level1Agg.yieldObj.dailyMoneyGain} 金币 / ${level1Agg.yieldObj.dailyShardsGain} 碎片，满 4 级亲密（战利品加成 ${level4Agg.yieldObj.lootBonusPct}%）每天约多拿 ${level4Agg.yieldObj.dailyMoneyGain} 金币 / ${level4Agg.yieldObj.dailyShardsGain} 碎片${gapPart}。`;
       rawRecs.push({
         speciesId: cand.id,
         name,
@@ -12768,13 +13629,13 @@
         secondTheme: second ? second.theme : null,
         secondThemeZh,
         floorGain: best.floorGain,
-        baseFloors: best.baseY.estFloors,
-        withFriendFloors: best.withYSelected.estFloors,
+        baseFloors: best.baseFloors,
+        withFriendFloors: best.withFloors,
         replacesMember,
         expectedDailyUses,
-        selectedLevelYield,
-        level1Yield,
-        level4Yield,
+        selectedLevelYield: selectedAgg.yieldObj,
+        level1Yield: level1Agg.yieldObj,
+        level4Yield: level4Agg.yieldObj,
         raidGapTypes: coveredGapTypes,
         raidGapBonusValue,
         totalRankingScore,
@@ -25176,7 +26037,7 @@
   }
 
   // src/ui/dashboard/styles.ts
-  var DASHBOARD_SHARED_CSS = `:root {
+  var DASHBOARD_SHARED_CSS = `:root, :host {
   color-scheme: dark;
   --pcd-bg: #0f172a;
   --pcd-surface: #162033;
@@ -26603,6 +27464,67 @@
   .pc-dash-tab-title {
     white-space: nowrap;
   }
+}
+
+/* 游戏内「宝可梦排行」独立展开模式（3 页签精简布局，零影响 full 模式） */
+.pc-dash.pc-dash-mode-rank-overlay {
+  max-width: 1200px;
+  padding: 12px 12px 24px;
+}
+
+.pc-dash.pc-dash-mode-rank-overlay .pc-dash-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+}
+
+.pc-dash.pc-dash-mode-rank-overlay .pc-dash-tab {
+  min-height: 44px;
+  padding: 8px 8px;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.pc-dash.pc-dash-mode-rank-overlay .pc-dash-tab-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.pc-dash.pc-dash-mode-rank-overlay .pc-planner-divider {
+  display: none;
+}
+
+@media (max-width: 639px) {
+  .pc-dash.pc-dash-mode-rank-overlay {
+    padding: 10px 10px 20px;
+    gap: 10px;
+  }
+
+  .pc-dash.pc-dash-mode-rank-overlay .pc-dash-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    max-width: none;
+  }
+
+  .pc-dash.pc-dash-mode-rank-overlay .pc-dash-tab {
+    min-height: 44px;
+    padding: 8px 4px;
+    white-space: nowrap;
+    text-align: center;
+    align-items: center;
+  }
+
+  .pc-dash.pc-dash-mode-rank-overlay .pc-dash-tab-title {
+    font-size: 12.5px;
+  }
 }`;
 
   // src/viewmodel/dashboard/types.ts
@@ -27000,70 +27922,159 @@
       requireReadyNow: false
     });
     if (pool.length === 0) return { top3: [], ugCandidates: [] };
-    const maxRank = 5;
+    const maxRank = rules.config.UNDERGROUND.RANK_MAX || 5;
     const maxLevel = rules.config.MAX_LEVEL || 100;
     const mine = /* @__PURE__ */ new Set();
+    const normalizedPool = [];
     for (let i = 0; i < pool.length; i++) {
-      const uid = pool[i].mon.uid;
-      if (uid) mine.add(uid);
+      const rawMon = pool[i].mon;
+      const uid = rawMon.uid || `planner_pool:${i}:${rawMon.id}`;
+      const mon = rawMon.uid ? rawMon : { ...rawMon, uid };
+      mine.add(uid);
+      normalizedPool.push(mon);
     }
     const dexBonus = buildDexBonusMap(save, rules);
     const ctx = ctxFromSave(save, rules, { mine, dexBonus, ignoreStaleAdv: true });
+    const batchCache = {
+      dexBonus,
+      themeScores: /* @__PURE__ */ new Map()
+    };
+    markScoringImmutableBatch(batchCache);
     const themes = getUndergroundThemeKeys(rules);
     const quota = Math.max(1, perDayQuota || 10);
     const teamLimit = Math.max(1, Math.floor(Number(rules.config.UNDERGROUND.TEAM ?? 3) || 3));
-    const underRec = save?.under;
-    const peakFloor = Math.max(
-      0,
-      Math.floor(Number(underRec?.top ?? 0) || 0),
-      Math.floor(Number(underRec?.best ?? 0) || 0)
-    );
-    const ugCfg = rules.config.UNDERGROUND;
-    const startFloors = ugCfg.FROM ?? ugCfg.START_FLOORS ?? [25, 50, 75, 100, 150];
-    let startFloor = 1;
-    for (let i = 0; i < startFloors.length; i++) {
-      const sf = startFloors[i];
-      if (peakFloor >= sf && sf > startFloor) startFloor = sf;
-    }
-    const conflictsInUgTeam = (a, b) => {
-      if (isMegaId(rules, a.id) && isMegaId(rules, b.id)) return true;
-      const ba = beingOf(rules, a);
-      const bb = beingOf(rules, b);
-      if (ba && bb && ba === bb) return true;
-      return teamApart(rules, a.id, b.id);
+    const megaOpen = resolveUgMegaOpen(rules, save);
+    const modeTable = buildUgModeFloorTable(rules, save, megaOpen, "balanced");
+    const maxFloors = modeTable.maxFloors;
+    const canPair = (a, b) => {
+      if (a.uid === b.uid) return false;
+      if (a.isMega && b.isMega) return false;
+      if (a.beingKey && b.beingKey && a.beingKey === b.beingKey) return false;
+      if (teamApart(rules, a.mon.id, b.mon.id)) return false;
+      return true;
+    };
+    const pickBestLegal = (list, count, seedMons = []) => {
+      const picked = [...seedMons];
+      for (let i = 0; i < list.length && picked.length < count; i++) {
+        const m = list[i].mon;
+        if (isUgTripleLegal(rules, [...picked, m])) {
+          picked.push(m);
+        }
+      }
+      return picked;
+    };
+    const evalTeamFast = (mons, themeKey) => {
+      if (mons.length === 0) return { fl: 0, totalVal: 0 };
+      const fl = estimateTeamFloorsCached(rules, mons, themeKey, ctx, 1, maxFloors, batchCache);
+      return { fl, totalVal: modeTable.bestBaseVal[fl] ?? 0 };
+    };
+    const isFastMetricBetter = (cand, cur) => cand.totalVal > cur.totalVal + 0.5 || Math.abs(cand.totalVal - cur.totalVal) <= 0.5 && cand.fl > cur.fl;
+    const evalTeamFull = (mons, themeKey) => {
+      const baseFl = estimateTeamFloorsCached(rules, mons, themeKey, ctx, 1, maxFloors, batchCache);
+      const sf = mons.length > 0 ? modeTable.bestStartFloor[baseFl] || 1 : 1;
+      return estimateUndergroundRunYield(rules, mons, themeKey, {
+        ctx,
+        startFloor: sf,
+        megaOpen,
+        batchCache
+      });
     };
     const baselines = [];
     for (let tIdx = 0; tIdx < themes.length; tIdx++) {
       const theme = themes[tIdx];
-      const scored = pool.map((p) => ({
-        mon: p.mon,
-        score: scoreMonForUndergroundTheme(rules, p.mon, theme, ctx)
-      }));
-      scored.sort((a, b) => b.score - a.score || a.mon.id - b.mon.id);
-      const team = [];
-      const scores = [];
-      for (let i = 0; i < scored.length && team.length < teamLimit; i++) {
-        const cand = scored[i];
-        let ok = true;
-        for (let j = 0; j < team.length; j++) {
-          if (conflictsInUgTeam(team[j], cand.mon)) {
-            ok = false;
-            break;
-          }
-        }
-        if (ok) {
-          team.push(cand.mon);
-          scores.push(cand.score);
+      const preOwn = normalizedPool.map((mon) => {
+        const uid = mon.uid;
+        const score = scoreMonCached(rules, mon, theme, ctx, batchCache);
+        const basePower = getMonBasePowerCached(rules, mon, ctx, batchCache);
+        return { mon, uid, score, basePower };
+      });
+      const byScalar = preOwn.slice().sort((a, b) => b.score - a.score || a.uid.localeCompare(b.uid));
+      const byPower = preOwn.slice().sort((a, b) => b.basePower - a.basePower || a.uid.localeCompare(b.uid));
+      const mergedOwnMap = /* @__PURE__ */ new Map();
+      for (let i = 0; i < Math.min(18, byScalar.length); i++) {
+        const x = byScalar[i];
+        mergedOwnMap.set(x.uid, x);
+      }
+      for (let i = 0; i < Math.min(24, byPower.length); i++) {
+        const x = byPower[i];
+        if (!mergedOwnMap.has(x.uid)) mergedOwnMap.set(x.uid, x);
+      }
+      const enrichedOwn = [];
+      for (const item of mergedOwnMap.values()) {
+        const mu = getUgMonThemeMatchupCached(rules, item.mon, theme, ctx, batchCache);
+        const mega = isMegaId(rules, item.mon.id);
+        enrichedOwn.push({
+          mon: item.mon,
+          uid: item.uid,
+          score: item.score,
+          basePower: item.basePower,
+          soloAnaF: mu?.soloAnaF ?? 1,
+          isMega: mega,
+          beingKey: mega ? null : beingOf(rules, item.mon)
+        });
+      }
+      enrichedOwn.sort((a, b) => b.soloAnaF - a.soloAnaF || b.score - a.score || a.uid.localeCompare(b.uid));
+      const ownPool = enrichedOwn.slice(0, 14);
+      const ownPoolUidSet = new Set(ownPool.map((x) => x.uid));
+      for (let i = 0; i < Math.min(2, byScalar.length); i++) {
+        const hit = enrichedOwn.find((x) => x.uid === byScalar[i].uid);
+        if (hit && !ownPoolUidSet.has(hit.uid)) {
+          ownPool.push(hit);
+          ownPoolUidSet.add(hit.uid);
         }
       }
-      const teamScore = scores.reduce((acc, v) => acc + v, 0);
-      const y = estimateUndergroundRunYield(rules, team, theme, { ctx, teamScore, startFloor });
+      let bestTeam = [];
+      let bestMetric = null;
+      if (teamLimit === 3 && ownPool.length >= 3) {
+        const n = ownPool.length;
+        for (let i = 0; i < n - 2; i++) {
+          const a = ownPool[i];
+          for (let j = i + 1; j < n - 1; j++) {
+            const b = ownPool[j];
+            if (!canPair(a, b)) continue;
+            const hasMegaAB = a.isMega || b.isMega;
+            for (let k = j + 1; k < n; k++) {
+              const c = ownPool[k];
+              if (hasMegaAB && c.isMega) continue;
+              if (!canPair(a, c) || !canPair(b, c)) continue;
+              const triple = [a.mon, b.mon, c.mon];
+              const m = evalTeamFast(triple, theme);
+              if (!bestMetric || isFastMetricBetter(m, bestMetric)) {
+                bestMetric = m;
+                bestTeam = triple;
+              }
+            }
+          }
+        }
+      }
+      if (bestTeam.length === 0) {
+        bestTeam = pickBestLegal(ownPool, teamLimit);
+        bestMetric = evalTeamFast(bestTeam, theme);
+      }
+      const partnerPool = ownPool.slice(0, 8);
+      const partnerUidSet = new Set(partnerPool.map((x) => x.uid));
+      let minTeamSoloAnaF = Infinity;
+      for (let i = 0; i < bestTeam.length; i++) {
+        const uid = bestTeam[i].uid;
+        const found = ownPool.find((x) => x.uid === uid);
+        if (found) {
+          if (found.soloAnaF < minTeamSoloAnaF) minTeamSoloAnaF = found.soloAnaF;
+          if (!partnerUidSet.has(uid)) {
+            partnerPool.push(found);
+            partnerUidSet.add(uid);
+          }
+        }
+      }
+      if (!Number.isFinite(minTeamSoloAnaF)) minTeamSoloAnaF = 1;
+      const y = evalTeamFull(bestTeam, theme);
       baselines.push({
         theme,
         themeZh: THEME_ZH[theme] ?? theme,
-        team,
-        scores,
-        teamScore,
+        team: bestTeam,
+        ownPool,
+        partnerPool,
+        minTeamSoloAnaF,
+        fastMetric: bestMetric,
         estFloors: y.estFloors,
         estMoney: y.estMoney,
         estShards: y.estShards,
@@ -27074,8 +28085,8 @@
     const bestByKey = /* @__PURE__ */ new Map();
     const ownedShinyBaseIds = /* @__PURE__ */ new Set();
     const bestNormalById = /* @__PURE__ */ new Map();
-    for (let i = 0; i < pool.length; i++) {
-      const m = pool[i].mon;
+    for (let i = 0; i < normalizedPool.length; i++) {
+      const m = normalizedPool[i];
       const curRank = rankOf(rules, m);
       const curLv = Math.max(1, Math.floor(Number(m.level) || 1));
       if (m.shiny) {
@@ -27110,7 +28121,9 @@
     const canSpeciesBeShiny = (speciesId) => canCatchShinyInSave(rules, save, speciesId, shinyGuard);
     const tasteMax = rules.config.TASTES?.MAX ?? 100;
     const resolveUpgradedMon = (mon, forceShiny = false) => {
-      const baseMon = forceShiny ? { ...mon, shiny: true } : mon;
+      const synthUid = forceShiny ? `planner_catch_shiny:${mon.id}` : mon.uid;
+      if (forceShiny) mine.add(synthUid);
+      const baseMon = forceShiny ? { ...mon, uid: synthUid, shiny: true } : mon;
       const hasFedTaste = Boolean(
         !forceShiny && baseMon.taste?.up && TASTE_STATS.some((s) => Number(baseMon.taste?.up?.[s] ?? 0) > 0)
       );
@@ -27131,7 +28144,7 @@
         const candMon = { ...baseMon, rank: maxRank, level: maxLevel, taste: tasteCandidates[k] };
         let total = 0;
         for (let tIdx = 0; tIdx < baselines.length; tIdx++) {
-          total += scoreMonForUndergroundTheme(rules, candMon, baselines[tIdx].theme, ctx);
+          total += scoreMonCached(rules, candMon, baselines[tIdx].theme, ctx, batchCache);
         }
         if (total > bestTotal) {
           bestTotal = total;
@@ -27143,60 +28156,120 @@
     const calcPeakScore = (candMon) => {
       let peak = 0;
       for (let tIdx = 0; tIdx < baselines.length; tIdx++) {
-        const s = scoreMonForUndergroundTheme(rules, candMon, baselines[tIdx].theme, ctx);
+        const s = scoreMonCached(rules, candMon, baselines[tIdx].theme, ctx, batchCache);
         if (s > peak) peak = s;
       }
       return peak;
     };
-    const roughUpgrade = [];
+    const powerPreUpgrade = [];
     for (const mon of bestByKey.values()) {
       const probe = { ...mon, rank: maxRank, level: maxLevel };
-      roughUpgrade.push({ mon, roughPeak: calcPeakScore(probe) });
+      powerPreUpgrade.push({
+        mon,
+        probe,
+        roughPower: getMonBasePowerCached(rules, probe, ctx, batchCache)
+      });
     }
-    roughUpgrade.sort((a, b) => b.roughPeak - a.roughPeak || a.mon.id - b.mon.id);
-    const stage1Upgrade = [];
-    for (let i = 0; i < Math.min(60, roughUpgrade.length); i++) {
-      const mon = roughUpgrade[i].mon;
+    powerPreUpgrade.sort((a, b) => b.roughPower - a.roughPower || a.mon.id - b.mon.id);
+    const roughUpgradeSlice = powerPreUpgrade.slice(0, 150);
+    const roughUpgrade = roughUpgradeSlice.map((x) => ({
+      mon: x.mon,
+      roughPeak: calcPeakScore(x.probe),
+      roughPower: x.roughPower
+    }));
+    const roughUpByPeak = roughUpgrade.slice().sort((a, b) => b.roughPeak - a.roughPeak || a.mon.id - b.mon.id);
+    const roughUpMerged = /* @__PURE__ */ new Map();
+    for (let i = 0; i < Math.min(24, roughUpByPeak.length); i++) {
+      const m = roughUpByPeak[i].mon;
+      roughUpMerged.set(m.uid, m);
+    }
+    for (let i = 0; i < Math.min(28, roughUpgradeSlice.length); i++) {
+      const m = roughUpgradeSlice[i].mon;
+      if (!roughUpMerged.has(m.uid)) roughUpMerged.set(m.uid, m);
+    }
+    const stage1UpgradeAll = [];
+    for (const mon of roughUpMerged.values()) {
       const upgraded = resolveUpgradedMon(mon, false);
-      stage1Upgrade.push({
+      stage1UpgradeAll.push({
         mon,
         upgraded,
         peakScore: calcPeakScore(upgraded),
+        basePower: getMonBasePowerCached(rules, upgraded, ctx, batchCache),
         actionType: "upgrade",
         shinyBonusPct: 0
       });
     }
-    stage1Upgrade.sort((a, b) => b.peakScore - a.peakScore || a.mon.id - b.mon.id);
-    const roughCatchShiny = [];
+    const upByPeak = stage1UpgradeAll.slice().sort((a, b) => b.peakScore - a.peakScore || a.mon.id - b.mon.id);
+    const upByPower = stage1UpgradeAll.slice().sort((a, b) => b.basePower - a.basePower || a.mon.id - b.mon.id);
+    const stage1UpgradeMap = /* @__PURE__ */ new Map();
+    for (let i = 0; i < Math.min(16, upByPeak.length); i++) {
+      const c = upByPeak[i];
+      stage1UpgradeMap.set(c.mon.uid, c);
+    }
+    for (let i = 0; i < Math.min(18, upByPower.length); i++) {
+      const c = upByPower[i];
+      if (!stage1UpgradeMap.has(c.mon.uid)) stage1UpgradeMap.set(c.mon.uid, c);
+    }
+    const powerPreCatchShiny = [];
     for (const [speciesId, normMon] of bestNormalById.entries()) {
       if (ownedShinyBaseIds.has(baseOf(rules, speciesId))) continue;
       if (!canSpeciesBeShiny(speciesId)) continue;
       const shinyBonus = shinyStat(rules, { ...normMon, shiny: true }, ctx);
       if (shinyBonus <= 0) continue;
-      const probe = { ...normMon, shiny: true, rank: maxRank, level: maxLevel, taste: void 0 };
-      roughCatchShiny.push({
+      const probeUid = `planner_catch_probe:${speciesId}`;
+      mine.add(probeUid);
+      const probe = { ...normMon, uid: probeUid, shiny: true, rank: maxRank, level: maxLevel, taste: void 0 };
+      powerPreCatchShiny.push({
         mon: normMon,
+        probe,
         shinyBonusPct: Math.round(shinyBonus * 100),
-        roughPeak: calcPeakScore(probe)
+        roughPower: getMonBasePowerCached(rules, probe, ctx, batchCache)
       });
     }
-    roughCatchShiny.sort((a, b) => b.roughPeak - a.roughPeak || a.mon.id - b.mon.id);
-    const stage1CatchShiny = [];
-    for (let i = 0; i < Math.min(24, roughCatchShiny.length); i++) {
-      const entry = roughCatchShiny[i];
+    powerPreCatchShiny.sort((a, b) => b.roughPower - a.roughPower || a.mon.id - b.mon.id);
+    const roughCsSlice = powerPreCatchShiny.slice(0, 60);
+    const roughCatchShiny = roughCsSlice.map((x) => ({
+      mon: x.mon,
+      shinyBonusPct: x.shinyBonusPct,
+      roughPeak: calcPeakScore(x.probe),
+      roughPower: x.roughPower
+    }));
+    const roughCsByPeak = roughCatchShiny.slice().sort((a, b) => b.roughPeak - a.roughPeak || a.mon.id - b.mon.id);
+    const roughCsMerged = /* @__PURE__ */ new Map();
+    for (let i = 0; i < Math.min(12, roughCsByPeak.length); i++) {
+      const x = roughCsByPeak[i];
+      roughCsMerged.set(x.mon.id, x);
+    }
+    for (let i = 0; i < Math.min(12, roughCatchShiny.length); i++) {
+      const x = roughCatchShiny[i];
+      if (!roughCsMerged.has(x.mon.id)) roughCsMerged.set(x.mon.id, x);
+    }
+    const stage1CatchShinyAll = [];
+    for (const entry of roughCsMerged.values()) {
       const upgraded = resolveUpgradedMon(entry.mon, true);
-      stage1CatchShiny.push({
+      stage1CatchShinyAll.push({
         mon: entry.mon,
         upgraded,
         peakScore: calcPeakScore(upgraded),
+        basePower: getMonBasePowerCached(rules, upgraded, ctx, batchCache),
         actionType: "catch_shiny",
         shinyBonusPct: entry.shinyBonusPct
       });
     }
-    stage1CatchShiny.sort((a, b) => b.peakScore - a.peakScore || a.mon.id - b.mon.id);
+    const csByPeak = stage1CatchShinyAll.slice().sort((a, b) => b.peakScore - a.peakScore || a.mon.id - b.mon.id);
+    const csByPower = stage1CatchShinyAll.slice().sort((a, b) => b.basePower - a.basePower || a.mon.id - b.mon.id);
+    const stage1CatchShinyMap = /* @__PURE__ */ new Map();
+    for (let i = 0; i < Math.min(7, csByPeak.length); i++) {
+      const c = csByPeak[i];
+      stage1CatchShinyMap.set(c.mon.id, c);
+    }
+    for (let i = 0; i < Math.min(7, csByPower.length); i++) {
+      const c = csByPower[i];
+      if (!stage1CatchShinyMap.has(c.mon.id)) stage1CatchShinyMap.set(c.mon.id, c);
+    }
     const candidates = [
-      ...stage1Upgrade.slice(0, 40),
-      ...stage1CatchShiny.slice(0, 12)
+      ...stage1UpgradeMap.values(),
+      ...stage1CatchShinyMap.values()
     ];
     const rawEvaluated = [];
     const runsPerTheme = quota / Math.max(1, baselines.length);
@@ -27204,6 +28277,17 @@
       const { mon, upgraded, actionType, shinyBonusPct } = candidates[cIdx];
       const curRank = rankOf(rules, mon);
       const curLevel = Math.max(1, Math.floor(Number(mon.level) || 1));
+      const upMega = isMegaId(rules, upgraded.id);
+      const upBeing = upMega ? null : beingOf(rules, upgraded);
+      const upCandBase = {
+        mon: upgraded,
+        uid: upgraded.uid,
+        score: 0,
+        basePower: 0,
+        soloAnaF: 1,
+        isMega: upMega,
+        beingKey: upBeing
+      };
       let sumMoneyGain = 0;
       let sumShardsGain = 0;
       let sumLv4GeoGain = 0;
@@ -27216,49 +28300,60 @@
       let bestReplaces = null;
       for (let tIdx = 0; tIdx < baselines.length; tIdx++) {
         const base = baselines[tIdx];
-        const newScore = scoreMonForUndergroundTheme(rules, upgraded, base.theme, ctx);
-        const conflictIndices = [];
-        for (let j = 0; j < base.team.length; j++) {
-          if (conflictsInUgTeam(base.team[j], upgraded)) {
-            conflictIndices.push(j);
+        const upMu = getUgMonThemeMatchupCached(rules, upgraded, base.theme, ctx, batchCache);
+        const upSolo = upMu?.soloAnaF ?? 1;
+        let candBestTeam = [];
+        let candBestMetric = null;
+        if (teamLimit === 3 && base.team.length === 3) {
+          for (let dropIdx = 0; dropIdx < 3; dropIdx++) {
+            const pA = base.team[(dropIdx + 1) % 3];
+            const pB = base.team[(dropIdx + 2) % 3];
+            if (actionType === "upgrade" && (pA.uid === mon.uid || pB.uid === mon.uid)) continue;
+            const triple = [upgraded, pA, pB];
+            if (!isUgTripleLegal(rules, triple)) continue;
+            const m = evalTeamFast(triple, base.theme);
+            if (!candBestMetric || isFastMetricBetter(m, candBestMetric)) {
+              candBestMetric = m;
+              candBestTeam = triple;
+            }
           }
         }
-        let replaceIdx = -1;
-        if (conflictIndices.length > 1) {
+        const needFullPartnerSearch = teamLimit !== 3 || base.team.length < 3 || upSolo >= base.minTeamSoloAnaF * 0.78 || candBestMetric !== null && candBestMetric.fl >= base.fastMetric.fl - 10;
+        if (needFullPartnerSearch) {
+          const partners = [];
+          for (let i = 0; i < base.partnerPool.length; i++) {
+            const p = base.partnerPool[i];
+            if (actionType === "upgrade" && p.uid === mon.uid) continue;
+            if (!canPair(upCandBase, p)) continue;
+            partners.push(p);
+          }
+          if (teamLimit === 3 && partners.length >= 2) {
+            const pn = partners.length;
+            for (let i = 0; i < pn - 1; i++) {
+              const a = partners[i];
+              const hasMegaUA = upMega || a.isMega;
+              for (let j = i + 1; j < pn; j++) {
+                const b = partners[j];
+                if (hasMegaUA && b.isMega) continue;
+                if (!canPair(a, b)) continue;
+                const triple = [upgraded, a.mon, b.mon];
+                const m = evalTeamFast(triple, base.theme);
+                if (!candBestMetric || isFastMetricBetter(m, candBestMetric)) {
+                  candBestMetric = m;
+                  candBestTeam = triple;
+                }
+              }
+            }
+          }
+          if (candBestTeam.length === 0) {
+            candBestTeam = pickBestLegal(partners, teamLimit, [upgraded]);
+            candBestMetric = evalTeamFast(candBestTeam, base.theme);
+          }
+        }
+        if (!candBestMetric || !isFastMetricBetter(candBestMetric, base.fastMetric)) {
           continue;
-        } else if (conflictIndices.length === 1) {
-          const conflictIdx = conflictIndices[0];
-          if (newScore > base.scores[conflictIdx]) {
-            replaceIdx = conflictIdx;
-          }
-        } else if (base.team.length < teamLimit) {
-          replaceIdx = base.team.length;
-        } else {
-          let minIdx = 0;
-          for (let j = 1; j < base.scores.length; j++) {
-            if (base.scores[j] < base.scores[minIdx]) minIdx = j;
-          }
-          if (newScore > base.scores[minIdx]) {
-            replaceIdx = minIdx;
-          }
         }
-        if (replaceIdx < 0) continue;
-        const nextTeam = base.team.slice();
-        const nextScores = base.scores.slice();
-        const replacedMon = replaceIdx < base.team.length ? base.team[replaceIdx] : null;
-        if (replaceIdx < nextTeam.length) {
-          nextTeam[replaceIdx] = upgraded;
-          nextScores[replaceIdx] = newScore;
-        } else {
-          nextTeam.push(upgraded);
-          nextScores.push(newScore);
-        }
-        const nextTeamScore = nextScores.reduce((acc, v) => acc + v, 0);
-        const nextY = estimateUndergroundRunYield(rules, nextTeam, base.theme, {
-          ctx,
-          teamScore: nextTeamScore,
-          startFloor
-        });
+        const nextY = evalTeamFull(candBestTeam, base.theme);
         const valGain = Math.max(0, nextY.totalValue - base.totalValue);
         const floorGain = Math.max(0, nextY.estFloors - base.estFloors);
         const moneyGain = Math.max(0, nextY.estMoney - base.estMoney);
@@ -27275,7 +28370,23 @@
             bestThemeValGain = valGain;
             bestTheme = base.theme;
             bestThemeZh = base.themeZh;
-            bestReplaces = replacedMon && (actionType === "catch_shiny" || replacedMon.uid !== mon.uid) ? replacedMon : null;
+            const nextUidSet = new Set(candBestTeam.map((m) => m.uid));
+            const dropped = base.team.filter((m) => !nextUidSet.has(m.uid));
+            if (dropped.length === 0) {
+              bestReplaces = null;
+            } else if (actionType === "upgrade" && dropped.length === 1 && dropped[0].uid === mon.uid) {
+              bestReplaces = null;
+            } else {
+              const nonSelfDropped = actionType === "upgrade" ? dropped.filter((m) => m.uid !== mon.uid) : dropped;
+              const conflictDropped = nonSelfDropped.find((m) => {
+                const mMega = isMegaId(rules, m.id);
+                if (upMega && mMega) return true;
+                const mBeing = mMega ? null : beingOf(rules, m);
+                if (upBeing && mBeing && upBeing === mBeing) return true;
+                return teamApart(rules, upgraded.id, m.id);
+              });
+              bestReplaces = conflictDropped ?? nonSelfDropped[nonSelfDropped.length - 1] ?? null;
+            }
           }
         }
       }
@@ -28714,292 +29825,531 @@
   }
 
   // src/viewmodel/dashboard/strength_and_road.ts
+  var QUEST_TRADE_SET_CACHE = /* @__PURE__ */ new WeakMap();
+  function getQuestTradeSet(rules) {
+    const cached = QUEST_TRADE_SET_CACHE.get(rules);
+    if (cached) return cached;
+    const raw = rules.config.ONLINE_TRADE?.QUEST ?? [];
+    const set = /* @__PURE__ */ new Set();
+    for (let i = 0; i < raw.length; i++) {
+      const id = Number(raw[i]);
+      if (Number.isFinite(id) && id > 0) set.add(id);
+    }
+    QUEST_TRADE_SET_CACHE.set(rules, set);
+    return set;
+  }
+  function isQuestTradeLockedSpecies(rules, speciesId) {
+    const questSet = getQuestTradeSet(rules);
+    if (questSet.size === 0) return false;
+    if (questSet.has(speciesId)) return true;
+    const baseId = baseOf(rules, speciesId);
+    return baseId > 0 && questSet.has(baseId);
+  }
+  function isWorldTradableSpecies(rules, speciesId) {
+    const d = rules.dex[speciesId];
+    if (!d) return false;
+    if (d.legendary || d.mythical || d.unique || d.mega) return false;
+    if (isMegaId(rules, speciesId)) return false;
+    if (isQuestTradeLockedSpecies(rules, speciesId)) return false;
+    return true;
+  }
+  var EVO_PARENTS_CACHE = /* @__PURE__ */ new WeakMap();
+  function getEvolutionParentMap(rules) {
+    const cached = EVO_PARENTS_CACHE.get(rules);
+    if (cached) return cached;
+    const parents = /* @__PURE__ */ new Map();
+    const link = (fromRaw, toRaw) => {
+      const from = Number(fromRaw);
+      const to = Number(toRaw);
+      if (!Number.isFinite(from) || !Number.isFinite(to) || from <= 0 || to <= 0 || from === to) return;
+      let s = parents.get(to);
+      if (!s) {
+        s = /* @__PURE__ */ new Set();
+        parents.set(to, s);
+      }
+      s.add(from);
+      const baseFrom = baseOf(rules, from);
+      const baseTo = baseOf(rules, to);
+      if (baseFrom > 0 && baseTo > 0 && baseFrom !== baseTo) {
+        let sb = parents.get(baseTo);
+        if (!sb) {
+          sb = /* @__PURE__ */ new Set();
+          parents.set(baseTo, sb);
+        }
+        sb.add(baseFrom);
+      }
+    };
+    for (const [fromStr, list] of Object.entries(rules.evolutions ?? {})) {
+      const from = Number(fromStr);
+      if (!Array.isArray(list)) continue;
+      for (let i = 0; i < list.length; i++) {
+        link(from, Number(list[i]?.to));
+      }
+    }
+    for (const [fromStr, list] of Object.entries(rules.familyLinks ?? {})) {
+      const from = Number(fromStr);
+      if (!Array.isArray(list)) continue;
+      for (let i = 0; i < list.length; i++) {
+        link(from, Number(list[i]));
+      }
+    }
+    for (const [toStr, rawFrom] of Object.entries(rules.prevo ?? {})) {
+      const to = Number(toStr);
+      const from = typeof rawFrom === "number" ? rawFrom : rawFrom && typeof rawFrom === "object" && "from" in rawFrom ? Number(rawFrom.from) : NaN;
+      link(from, to);
+    }
+    EVO_PARENTS_CACHE.set(rules, parents);
+    return parents;
+  }
+  function buildOwnedEvoAncestorSet(rules, ownedIds) {
+    const parents = getEvolutionParentMap(rules);
+    const coveredAncestors = /* @__PURE__ */ new Set();
+    const queue = [];
+    for (const id of ownedIds) {
+      queue.push(id);
+    }
+    while (queue.length > 0) {
+      const cur = queue.pop();
+      const ps = parents.get(cur);
+      if (!ps) continue;
+      for (const p of ps) {
+        if (!coveredAncestors.has(p)) {
+          coveredAncestors.add(p);
+          queue.push(p);
+        }
+      }
+    }
+    return coveredAncestors;
+  }
+  function isPlateFormSpecies(rules, speciesId) {
+    for (let i = 0; i < rules.forms.length; i++) {
+      const f = rules.forms[i];
+      if (f.id === speciesId) return Boolean(f.plate);
+    }
+    return false;
+  }
+  function buildSwitchableFormGroups(rules) {
+    const byBase = /* @__PURE__ */ new Map();
+    for (let i = 0; i < rules.forms.length; i++) {
+      const f = rules.forms[i];
+      if (!f || f.mega || !f.base || f.id === f.base) continue;
+      const dBase = rules.dex[f.base];
+      const dForm = rules.dex[f.id];
+      if (!dBase || !dForm) continue;
+      const isPlate = Boolean(f.plate);
+      const sameStats = dBase.stats.hp === dForm.stats.hp && dBase.stats.atk === dForm.stats.atk && dBase.stats.def === dForm.stats.def && dBase.stats.spa === dForm.stats.spa && dBase.stats.spd === dForm.stats.spd && dBase.stats.spe === dForm.stats.spe;
+      const sameTypes = dBase.types.length === dForm.types.length && dBase.types.every((tp, idx) => tp === dForm.types[idx]);
+      const isSameStatDriveForm = Boolean(f.single && sameStats && sameTypes);
+      if (!isPlate && !isSameStatDriveForm) continue;
+      let bucket = byBase.get(f.base);
+      if (!bucket) {
+        bucket = { hasPlate: isPlate, ids: [f.base] };
+        byBase.set(f.base, bucket);
+      }
+      if (isPlate) bucket.hasPlate = true;
+      if (!bucket.ids.includes(f.id)) bucket.ids.push(f.id);
+    }
+    const groupByMemberId = /* @__PURE__ */ new Map();
+    const groupByBaseId = /* @__PURE__ */ new Map();
+    for (const [baseId, bucket] of byBase.entries()) {
+      if (bucket.ids.length <= 1) continue;
+      const meta = {
+        baseId,
+        isPlateGroup: bucket.hasPlate,
+        memberIds: bucket.ids
+      };
+      groupByBaseId.set(baseId, meta);
+      for (const id of bucket.ids) {
+        groupByMemberId.set(id, meta);
+      }
+    }
+    return { groupByMemberId, groupByBaseId };
+  }
   var STRENGTH_RANK_BASE_CACHE = /* @__PURE__ */ new WeakMap();
+  function buildOptimalInitialMon(rules, id, maxLevel, maxRank, tasteMax, neutralCtx, probeTypes) {
+    const d = rules.dex[id];
+    const baseMon = { uid: `sr_probe_${id}`, id, level: maxLevel, rank: maxRank, shiny: false };
+    let physCount = 0;
+    let specCount = 0;
+    const singleTypeBox = [""];
+    for (let i = 0; i < probeTypes.length; i++) {
+      singleTypeBox[0] = probeTypes[i];
+      const mv = bestMoveAgainst(rules, baseMon, singleTypeBox, neutralCtx);
+      if (mv.cat === "phys") physCount += 1;
+      else specCount += 1;
+    }
+    let primaryOff;
+    if (physCount > 0 && specCount === 0) primaryOff = "atk";
+    else if (specCount > 0 && physCount === 0) primaryOff = "spa";
+    else primaryOff = d.stats.atk >= d.stats.spa ? "atk" : "spa";
+    const isMixed = physCount > 0 && specCount > 0;
+    const hateStat = !isMixed ? primaryOff === "atk" ? "spa" : "atk" : d.stats.def <= d.stats.spd ? "def" : "spd";
+    const mon = {
+      uid: `sr_${id}_${primaryOff}_${hateStat}`,
+      id,
+      level: maxLevel,
+      rank: maxRank,
+      shiny: false,
+      taste: { up: { [primaryOff]: tasteMax }, h: hateStat }
+    };
+    return { mon, primaryOff, isMixed };
+  }
   function getOrBuildStrengthRankStaticPack(rules) {
     const cached = STRENGTH_RANK_BASE_CACHE.get(rules);
     if (cached) return cached;
     const maxRank = rules.config.UNDERGROUND.RANK_MAX || 5;
     const maxLevel = rules.config.MAX_LEVEL || 100;
+    const maxFloors = rules.config.UNDERGROUND.FLOORS ?? 1e3;
     const tasteMax = rules.config.TASTES?.MAX || 25;
     const neutralCtx = ctxFromSave(null, rules, {
       mine: /* @__PURE__ */ new Set(),
       dexBonus: {},
       ignoreStaleAdv: true
     });
-    const cfgThemes = rules.config.UNDERGROUND.THEMES;
     const themeKeys = getUndergroundThemeKeys(rules);
     const themes = themeKeys.map((key) => ({ key, zh: THEME_ZH[key] ?? key }));
     const themeCount = themes.length;
-    const themeTypesList = themes.map((th) => {
-      const hit = cfgThemes?.find((t) => t.key === th.key);
-      return hit && hit.types.length > 0 ? hit.types : UNDERGROUND_THEME_TYPES[th.key] ?? ["normal"];
-    });
-    const uniqueThemeTypes = [];
-    const uniqueThemeTypeIdx = /* @__PURE__ */ new Map();
-    const themeTypeIndices = themeTypesList.map(
-      (tps) => tps.map((tp) => {
-        let idx = uniqueThemeTypeIdx.get(tp);
-        if (idx === void 0) {
-          idx = uniqueThemeTypes.length;
-          uniqueThemeTypeIdx.set(tp, idx);
-          uniqueThemeTypes.push(tp);
-        }
-        return idx;
-      })
-    );
-    const uniqueTypeCount = uniqueThemeTypes.length;
-    const typePhysW = new Float64Array(uniqueTypeCount);
-    const typeSpecW = new Float64Array(uniqueTypeCount);
-    const typeDefInv = new Float64Array(uniqueTypeCount);
-    const rt = rules.config.UNDERGROUND.RANK_STAT ** maxRank;
-    const hpMultCombined = hpLevelMult(rules, maxLevel) * (neutralCtx.hpBoost ?? rules.config.HP_BOOST);
-    const lvFactor = Math.min(1, Math.max(0.2, maxLevel / (rules.config.MAX_LEVEL || 100)));
-    const upMult = 1 + tasteEff(rules, tasteMax);
-    const hateMult = 1 - (rules.config.TASTES?.DIS0 ?? 0);
-    const singleTypeBox = [""];
-    const statBase = new Float64Array(5);
-    const statUp = new Float64Array(5);
-    const statHate = new Float64Array(5);
-    const physCoef = new Float64Array(themeCount);
-    const specCoef = new Float64Array(themeCount);
-    const defCoef = new Float64Array(themeCount);
-    const upIndices = [];
-    const hateIndices = [];
-    const evalCandidateSum = (atk, def, spa, spd, spe) => {
-      const speedFactor = 0.85 + 0.42 * (spe / (spe + 260));
-      const defSqrt = Math.sqrt(Math.max(1, (def + spd) * 0.5));
-      let sum = 0;
+    const megaOpen = resolveUgMegaOpen(rules, null);
+    const modeTable = buildUgModeFloorTable(rules, null, megaOpen, "balanced");
+    const batchCache = { dexBonus: {}, themeScores: /* @__PURE__ */ new Map() };
+    markScoringImmutableBatch(batchCache);
+    const probeTypes = ["water", "fire", "steel", "dragon"];
+    const { groupByMemberId, groupByBaseId } = buildSwitchableFormGroups(rules);
+    const evalMonAcrossThemes = (mon) => {
+      const floors = new Array(themeCount);
+      const values = new Array(themeCount);
+      let sumFloors = 0;
+      let sumValues = 0;
       for (let t = 0; t < themeCount; t++) {
-        const avgOff = physCoef[t] * atk + specCoef[t] * spa;
-        const avgDef = defCoef[t] * defSqrt;
-        sum += Math.sqrt(Math.max(1, avgOff) * Math.max(1, avgDef)) * speedFactor * lvFactor;
+        const mu = getUgMonThemeMatchupCached(rules, mon, themes[t].key, neutralCtx, batchCache);
+        const fl = mu ? mu.soloAnaF : 1;
+        const val = modeTable.bestBaseVal[fl] ?? 0;
+        floors[t] = fl;
+        values[t] = val;
+        sumFloors += fl;
+        sumValues += val;
       }
-      return sum;
+      return { floors, values, sumFloors, sumValues };
     };
-    const rows = [];
+    const rawAllRows = [];
     for (const [idStr, d] of Object.entries(rules.dex)) {
       const id = Number(idStr);
       if (!Number.isFinite(id) || id <= 0 || !d || d.baby) continue;
       const types = Array.isArray(d.types) ? d.types : [];
-      const baseMon = { id, level: maxLevel, rank: maxRank, shiny: false };
-      const hpStat = Math.floor((Math.floor(2 * d.stats.hp * maxLevel / 100) + maxLevel + 10) * rt);
-      const hpVal = Math.floor(hpStat * hpMultCombined);
-      for (let k = 0; k < 5; k++) {
-        const statKey = TASTE_STATS[k];
-        const raw = (Math.floor(2 * d.stats[statKey] * maxLevel / 100) + 5) * rt;
-        statBase[k] = Math.floor(raw);
-        statUp[k] = Math.floor(raw * upMult);
-        statHate[k] = Math.floor(raw * hateMult);
-      }
-      for (let u = 0; u < uniqueTypeCount; u++) {
-        const tp = uniqueThemeTypes[u];
-        singleTypeBox[0] = tp;
-        const mv = bestMoveAgainst(rules, baseMon, singleTypeBox, neutralCtx);
-        const stab = types.includes(mv.type) ? 1.5 : 1;
-        const eff = mv.typeless ? 1 : typeMult(rules, mv.type, singleTypeBox, false);
-        const w = mv.power * stab * eff * (mv.acc / 100) / 100;
-        if (mv.cat === "phys") {
-          typePhysW[u] = w;
-          typeSpecW[u] = 0;
-        } else {
-          typePhysW[u] = 0;
-          typeSpecW[u] = w;
-        }
-        const taken = typeMult(rules, tp, types, false);
-        typeDefInv[u] = 1 / Math.max(0.35, taken);
-      }
-      let physTotal = 0;
-      let specTotal = 0;
-      for (let t = 0; t < themeCount; t++) {
-        const idxs = themeTypeIndices[t];
-        const n = Math.max(1, idxs.length);
-        let physSum = 0;
-        let specSum = 0;
-        let defSum = 0;
-        for (let i = 0; i < idxs.length; i++) {
-          const u = idxs[i];
-          physSum += typePhysW[u];
-          specSum += typeSpecW[u];
-          defSum += typeDefInv[u];
-        }
-        physCoef[t] = physSum / n;
-        specCoef[t] = specSum / n;
-        defCoef[t] = hpVal * defSum / n;
-        physTotal += physSum;
-        specTotal += specSum;
-      }
-      upIndices.length = 0;
-      if (physTotal > 0) upIndices.push(0);
-      if (specTotal > 0) upIndices.push(2);
-      const bestDefIdx = statUp[1] - statBase[1] >= statUp[3] - statBase[3] ? 1 : 3;
-      upIndices.push(bestDefIdx, 4);
-      hateIndices.length = 0;
-      if (physTotal === 0) {
-        hateIndices.push(0);
-      } else if (specTotal === 0) {
-        hateIndices.push(2);
-      } else {
-        const worstDefIdx = statBase[1] - statHate[1] <= statBase[3] - statHate[3] ? 1 : 3;
-        hateIndices.push(0, 2, worstDefIdx);
-        if (statBase[4] < 350) hateIndices.push(4);
-      }
-      let bestSum = evalCandidateSum(statBase[0], statBase[1], statBase[2], statBase[3], statBase[4]);
-      let bestU = -1;
-      let bestH = -1;
-      for (let ui = 0; ui < upIndices.length; ui++) {
-        const uIdx = upIndices[ui];
-        for (let hi = 0; hi < hateIndices.length; hi++) {
-          const hIdx = hateIndices[hi];
-          if (uIdx === hIdx) continue;
-          const candSum = evalCandidateSum(
-            uIdx === 0 ? statUp[0] : hIdx === 0 ? statHate[0] : statBase[0],
-            uIdx === 1 ? statUp[1] : hIdx === 1 ? statHate[1] : statBase[1],
-            uIdx === 2 ? statUp[2] : hIdx === 2 ? statHate[2] : statBase[2],
-            uIdx === 3 ? statUp[3] : hIdx === 3 ? statHate[3] : statBase[3],
-            uIdx === 4 ? statUp[4] : hIdx === 4 ? statHate[4] : statBase[4]
-          );
-          if (candSum > bestSum) {
-            bestSum = candSum;
-            bestU = uIdx;
-            bestH = hIdx;
-          }
-        }
-      }
-      const bestScores = new Array(themeCount);
-      const winAtk = bestU === 0 ? statUp[0] : bestH === 0 ? statHate[0] : statBase[0];
-      const winDef = bestU === 1 ? statUp[1] : bestH === 1 ? statHate[1] : statBase[1];
-      const winSpa = bestU === 2 ? statUp[2] : bestH === 2 ? statHate[2] : statBase[2];
-      const winSpd = bestU === 3 ? statUp[3] : bestH === 3 ? statHate[3] : statBase[3];
-      const winSpe = bestU === 4 ? statUp[4] : bestH === 4 ? statHate[4] : statBase[4];
-      const speedFactor = 0.85 + 0.42 * (winSpe / (winSpe + 260));
-      const defSqrt = Math.sqrt(Math.max(1, (winDef + winSpd) * 0.5));
-      for (let t = 0; t < themeCount; t++) {
-        const avgOff = physCoef[t] * winAtk + specCoef[t] * winSpa;
-        const avgDef = defCoef[t] * defSqrt;
-        bestScores[t] = Math.sqrt(Math.max(1, avgOff) * Math.max(1, avgDef)) * speedFactor * lvFactor;
-      }
-      rows.push({
+      const { mon, primaryOff, isMixed } = buildOptimalInitialMon(
+        rules,
+        id,
+        maxLevel,
+        maxRank,
+        tasteMax,
+        neutralCtx,
+        probeTypes
+      );
+      const ev = evalMonAcrossThemes(mon);
+      rawAllRows.push({
         speciesId: id,
+        mon,
         name: zhMonName(rules, id),
         types,
         typesZh: types.map((tp) => BOSS_TYPE_ZH[tp] ?? tp),
         isMega: isMegaId(rules, id),
         isLegend: isLegend(rules, id),
-        rawScores: bestScores
+        primaryOff,
+        isMixed,
+        floors: ev.floors,
+        values: ev.values,
+        sumFloors: ev.sumFloors,
+        sumValues: ev.sumValues
       });
     }
-    const themeMaxRaw = new Array(themes.length).fill(1);
-    const themeSortedIds = new Array(themes.length);
-    const rankByThemeAndIdx = new Array(themes.length);
-    for (let t = 0; t < themes.length; t++) {
+    const topTasteCandidates = rawAllRows.slice().sort((a, b) => b.sumFloors - a.sumFloors || b.sumValues - a.sumValues || a.speciesId - b.speciesId).slice(0, 80);
+    for (let i = 0; i < topTasteCandidates.length; i++) {
+      const row = topTasteCandidates[i];
+      const d = rules.dex[row.speciesId];
+      const hateStat = !row.isMixed ? row.primaryOff === "atk" ? "spa" : "atk" : d.stats.def <= d.stats.spd ? "def" : "spd";
+      const altUps = ["spe"];
+      if (row.isMixed) {
+        altUps.push(row.primaryOff === "atk" ? "spa" : "atk");
+      }
+      for (let a = 0; a < altUps.length; a++) {
+        const up = altUps[a];
+        const altMon = {
+          uid: `sr_${row.speciesId}_${up}_${hateStat}`,
+          id: row.speciesId,
+          level: maxLevel,
+          rank: maxRank,
+          shiny: false,
+          taste: { up: { [up]: tasteMax }, h: hateStat }
+        };
+        const altEv = evalMonAcrossThemes(altMon);
+        if (altEv.sumFloors > row.sumFloors || altEv.sumFloors === row.sumFloors && altEv.sumValues > row.sumValues) {
+          row.mon = altMon;
+          row.floors = altEv.floors;
+          row.values = altEv.values;
+          row.sumFloors = altEv.sumFloors;
+          row.sumValues = altEv.sumValues;
+        }
+      }
+    }
+    const rows = [];
+    const groupedBuckets = /* @__PURE__ */ new Map();
+    for (let i = 0; i < rawAllRows.length; i++) {
+      const row = rawAllRows[i];
+      const g = groupByMemberId.get(row.speciesId);
+      if (!g) {
+        rows.push(row);
+        continue;
+      }
+      let arr = groupedBuckets.get(g.baseId);
+      if (!arr) {
+        arr = [];
+        groupedBuckets.set(g.baseId, arr);
+      }
+      arr.push(row);
+    }
+    for (const [baseId, members] of groupedBuckets.entries()) {
+      const meta = groupByBaseId.get(baseId);
+      members.sort(
+        (a, b) => b.sumFloors - a.sumFloors || b.sumValues - a.sumValues || a.speciesId - b.speciesId
+      );
+      const best = members[0];
+      const baseName = zhMonName(rules, baseId);
+      let mergedName = baseName;
+      if (meta.isPlateGroup) {
+        const bestTypeZh = best.typesZh[0] ?? "一般";
+        const bestThemeFloorPerTopic = new Array(themeCount).fill(0);
+        for (let m = 0; m < members.length; m++) {
+          const mem = members[m];
+          for (let t = 0; t < themeCount; t++) {
+            if (mem.floors[t] > bestThemeFloorPerTopic[t]) {
+              bestThemeFloorPerTopic[t] = mem.floors[t];
+            }
+          }
+        }
+        const bestSwitchableThemes = [];
+        const themeOrder = themes.map((th, idx) => ({ zh: th.zh, fl: bestThemeFloorPerTopic[idx] })).sort((a, b) => b.fl - a.fl);
+        for (let k = 0; k < Math.min(3, themeOrder.length); k++) {
+          bestSwitchableThemes.push(themeOrder[k].zh);
+        }
+        mergedName = `${baseName}（可换石板·最优${bestTypeZh}，适配${bestSwitchableThemes.join("/")}等全主题）`;
+      }
+      rows.push({
+        ...best,
+        speciesId: baseId,
+        name: mergedName,
+        mergedFormIds: meta.memberIds
+      });
+    }
+    const themeMaxFloor = new Array(themeCount).fill(1);
+    const themeTopCandidates = new Array(themeCount);
+    const rankByThemeAndIdx = new Array(themeCount);
+    for (let t = 0; t < themeCount; t++) {
       const order = rows.map((_, idx) => idx);
       order.sort((ia, ib) => {
-        const diff = rows[ib].rawScores[t] - rows[ia].rawScores[t];
-        if (Math.abs(diff) > 1e-9) return diff;
+        const fDiff = rows[ib].floors[t] - rows[ia].floors[t];
+        if (fDiff !== 0) return fDiff;
+        const vDiff = rows[ib].values[t] - rows[ia].values[t];
+        if (Math.abs(vDiff) > 1e-6) return vDiff;
         return rows[ia].speciesId - rows[ib].speciesId;
       });
-      const topRaw = order.length > 0 ? Math.max(1, rows[order[0]].rawScores[t]) : 1;
-      themeMaxRaw[t] = topRaw;
-      themeSortedIds[t] = order.map((idx) => rows[idx].speciesId);
+      const topFloor = order.length > 0 ? Math.max(1, rows[order[0]].floors[t]) : 1;
+      themeMaxFloor[t] = topFloor;
       const rankArr = new Array(rows.length);
       for (let pos = 0; pos < order.length; pos++) {
         rankArr[order[pos]] = pos + 1;
       }
       rankByThemeAndIdx[t] = rankArr;
+      const picked = [];
+      const seenBeing = /* @__PURE__ */ new Set();
+      for (let pos = 0; pos < order.length && picked.length < 12; pos++) {
+        const r = rows[order[pos]];
+        const b = beingOf(rules, r.mon);
+        if (b && seenBeing.has(b)) continue;
+        if (b) seenBeing.add(b);
+        picked.push(r);
+      }
+      themeTopCandidates[t] = picked;
     }
-    const rowById = /* @__PURE__ */ new Map();
-    for (let i = 0; i < rows.length; i++) {
-      rowById.set(rows[i].speciesId, rows[i]);
+    const themeBestPairs = new Array(themeCount);
+    for (let t = 0; t < themeCount; t++) {
+      const cands = themeTopCandidates[t];
+      const thKey = themes[t].key;
+      const pairs = [];
+      for (let i = 0; i < Math.min(8, cands.length); i++) {
+        const a = cands[i];
+        const ba = beingOf(rules, a.mon);
+        for (let j = i + 1; j < Math.min(10, cands.length); j++) {
+          const b = cands[j];
+          if (a.isMega && b.isMega) continue;
+          const bb = beingOf(rules, b.mon);
+          if (ba && bb && ba === bb) continue;
+          if (teamApart(rules, a.speciesId, b.speciesId)) continue;
+          const f2 = estimateTeamFloorsCached(rules, [a.mon, b.mon], thKey, neutralCtx, 1, maxFloors, batchCache);
+          pairs.push({ a, b, hasMega: a.isMega || b.isMega, pairFloors: f2 });
+        }
+      }
+      pairs.sort(
+        (x, y) => y.pairFloors - x.pairFloors || x.a.speciesId - y.a.speciesId || x.b.speciesId - y.b.speciesId
+      );
+      themeBestPairs[t] = pairs;
     }
-    const staticEntries = rows.map((row, idx) => {
+    const pickBestPartnersExact = (row, peakIdx) => {
+      const thKey = themes[peakIdx].key;
+      const cands = themeTopCandidates[peakIdx] ?? [];
+      const selfBeing = beingOf(rules, row.mon);
+      const validCands = [];
+      for (let i = 0; i < cands.length; i++) {
+        const c = cands[i];
+        if (c.speciesId === row.speciesId) continue;
+        if (row.isMega && c.isMega) continue;
+        const cb = beingOf(rules, c.mon);
+        if (selfBeing && cb && selfBeing === cb) continue;
+        if (teamApart(rules, row.speciesId, c.speciesId)) continue;
+        validCands.push(c);
+      }
+      if (validCands.length === 0) return [];
+      if (validCands.length === 1) {
+        const only = validCands[0];
+        return [{ speciesId: only.speciesId, name: only.name, isMega: only.isMega }];
+      }
+      const p1Ranked = validCands.map((c) => ({
+        c,
+        f2: estimateTeamFloorsCached(rules, [row.mon, c.mon], thKey, neutralCtx, 1, maxFloors, batchCache)
+      })).sort((a, b) => b.f2 - a.f2 || a.c.speciesId - b.c.speciesId);
+      let bestF3 = -1;
+      let bestP1 = null;
+      let bestP2 = null;
+      const p1Limit = Math.min(2, p1Ranked.length);
+      for (let i = 0; i < p1Limit; i++) {
+        const c1 = p1Ranked[i].c;
+        const b1 = beingOf(rules, c1.mon);
+        for (let j = 0; j < validCands.length; j++) {
+          const c2 = validCands[j];
+          if (c2.speciesId === c1.speciesId) continue;
+          if ((row.isMega || c1.isMega) && c2.isMega) continue;
+          const b2 = beingOf(rules, c2.mon);
+          if (b1 && b2 && b1 === b2) continue;
+          if (teamApart(rules, c1.speciesId, c2.speciesId)) continue;
+          const f3 = estimateTeamFloorsCached(
+            rules,
+            [row.mon, c1.mon, c2.mon],
+            thKey,
+            neutralCtx,
+            1,
+            maxFloors,
+            batchCache
+          );
+          if (f3 > bestF3) {
+            bestF3 = f3;
+            bestP1 = c1;
+            bestP2 = c2;
+          }
+        }
+      }
+      if (bestP1 && bestP2) {
+        return [
+          { speciesId: bestP1.speciesId, name: bestP1.name, isMega: bestP1.isMega },
+          { speciesId: bestP2.speciesId, name: bestP2.name, isMega: bestP2.isMega }
+        ];
+      }
+      return [{ speciesId: p1Ranked[0].c.speciesId, name: p1Ranked[0].c.name, isMega: p1Ranked[0].c.isMega }];
+    };
+    const pickBestPartnersFast = (row, peakIdx) => {
+      const pairs = themeBestPairs[peakIdx] ?? [];
+      const selfBeing = beingOf(rules, row.mon);
+      for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i];
+        if (row.isMega && pair.hasMega) continue;
+        if (pair.a.speciesId === row.speciesId || pair.b.speciesId === row.speciesId) continue;
+        const ba = beingOf(rules, pair.a.mon);
+        const bb = beingOf(rules, pair.b.mon);
+        if (selfBeing && (ba && selfBeing === ba || bb && selfBeing === bb)) continue;
+        if (teamApart(rules, row.speciesId, pair.a.speciesId)) continue;
+        if (teamApart(rules, row.speciesId, pair.b.speciesId)) continue;
+        return [
+          { speciesId: pair.a.speciesId, name: pair.a.name, isMega: pair.a.isMega },
+          { speciesId: pair.b.speciesId, name: pair.b.name, isMega: pair.b.isMega }
+        ];
+      }
+      return pickBestPartnersExact(row, peakIdx);
+    };
+    const sTotalThr = Math.round(70 * themeCount);
+    const aTotalThr = Math.round(58 * themeCount);
+    const bTotalThr = Math.round(45 * themeCount);
+    const drafts = rows.map((row, idx) => {
       const themeScores = [];
       let totalScore = 0;
-      let rawTotalScore = 0;
       let peakIdx = 0;
       let peakThemeScore = -1;
+      let peakRawFloor = -1;
       let versatilityCount = 0;
-      for (let t = 0; t < themes.length; t++) {
-        const raw = row.rawScores[t];
-        const norm = Math.max(0, Math.min(100, Math.round(raw / themeMaxRaw[t] * 100)));
+      for (let t = 0; t < themeCount; t++) {
+        const fl = row.floors[t];
+        const norm = Math.max(0, Math.min(100, Math.round(fl / themeMaxFloor[t] * 100)));
         const rankInTheme = rankByThemeAndIdx[t][idx];
         const isStrong = norm >= 75 || rankInTheme <= 35;
         if (isStrong) versatilityCount += 1;
         totalScore += norm;
-        rawTotalScore += raw;
-        if (norm > peakThemeScore) {
+        if (norm > peakThemeScore || norm === peakThemeScore && fl > peakRawFloor) {
           peakThemeScore = norm;
+          peakRawFloor = fl;
           peakIdx = t;
         }
         themeScores.push({
           theme: themes[t].key,
           themeZh: themes[t].zh,
           score: norm,
-          rawScore: Math.round(raw),
+          rawScore: fl,
           rankInTheme,
           isStrong
         });
       }
-      const avgScore = Math.round(totalScore / Math.max(1, themes.length));
-      const sTotalThr = Math.round(68 * themes.length);
-      const aTotalThr = Math.round(56 * themes.length);
-      const bTotalThr = Math.round(250 / 6 * themes.length);
+      const avgScore = Math.round(totalScore / Math.max(1, themeCount));
       const tier = totalScore >= sTotalThr ? "S" : totalScore >= aTotalThr ? "A" : totalScore >= bTotalThr ? "B" : "C";
-      const bestPartners = [];
-      const sortedForPeak = themeSortedIds[peakIdx] ?? [];
-      const selfBeing = beingOf(rules, { id: row.speciesId, shiny: false });
-      let hasMega = row.isMega;
-      let partner0Being = null;
-      for (let k = 0; k < sortedForPeak.length && bestPartners.length < 2; k++) {
-        const candId = sortedForPeak[k];
-        if (candId === row.speciesId) continue;
-        const candRow = rowById.get(candId);
-        if (!candRow) continue;
-        if (hasMega && candRow.isMega) continue;
-        const candBeing = beingOf(rules, { id: candId, shiny: false });
-        if (selfBeing && candBeing && selfBeing === candBeing) continue;
-        if (partner0Being && candBeing && partner0Being === candBeing) continue;
-        if (teamApart(rules, row.speciesId, candId)) continue;
-        if (bestPartners.length === 1 && teamApart(rules, bestPartners[0].speciesId, candId)) continue;
-        bestPartners.push({
-          speciesId: candRow.speciesId,
-          name: candRow.name,
-          isMega: candRow.isMega
-        });
-        if (candRow.isMega) hasMega = true;
-        if (bestPartners.length === 1) partner0Being = candBeing;
-      }
       return {
-        rankOrder: 0,
-        speciesId: row.speciesId,
-        name: row.name,
-        types: row.types,
-        typesZh: row.typesZh,
-        isMega: row.isMega,
-        isLegend: row.isLegend,
-        tier,
+        row,
         totalScore,
         avgScore,
-        rawTotalScore: Math.round(rawTotalScore),
-        peakTheme: themes[peakIdx].key,
-        peakThemeZh: themes[peakIdx].zh,
+        rawTotalScore: Math.round(row.sumFloors),
+        peakIdx,
         peakThemeScore: Math.max(0, peakThemeScore),
         versatilityCount,
-        versatilityLabel: `${versatilityCount}/${themes.length}`,
-        themeScores,
-        bestPartners
+        tier,
+        themeScores
       };
     });
-    staticEntries.sort(
-      (a, b) => b.totalScore - a.totalScore || b.versatilityCount - a.versatilityCount || b.peakThemeScore - a.peakThemeScore || b.rawTotalScore - a.rawTotalScore || a.speciesId - b.speciesId
+    drafts.sort(
+      (a, b) => b.totalScore - a.totalScore || b.versatilityCount - a.versatilityCount || b.peakThemeScore - a.peakThemeScore || b.rawTotalScore - a.rawTotalScore || b.row.sumValues - a.row.sumValues || a.row.speciesId - b.row.speciesId
     );
     let sTierCount = 0;
     let aTierCount = 0;
     let bTierCount = 0;
-    const finalized = staticEntries.map((item, i) => {
-      if (item.tier === "S") sTierCount += 1;
-      else if (item.tier === "A") aTierCount += 1;
-      else if (item.tier === "B") bTierCount += 1;
-      return { ...item, rankOrder: i + 1 };
+    const finalized = drafts.map((d, i) => {
+      if (d.tier === "S") sTierCount += 1;
+      else if (d.tier === "A") aTierCount += 1;
+      else if (d.tier === "B") bTierCount += 1;
+      const bestPartners = i < 60 ? pickBestPartnersExact(d.row, d.peakIdx) : pickBestPartnersFast(d.row, d.peakIdx);
+      return {
+        rankOrder: i + 1,
+        speciesId: d.row.speciesId,
+        name: d.row.name,
+        types: d.row.types,
+        typesZh: d.row.typesZh,
+        isMega: d.row.isMega,
+        isLegend: d.row.isLegend,
+        tier: d.tier,
+        totalScore: d.totalScore,
+        avgScore: d.avgScore,
+        rawTotalScore: d.rawTotalScore,
+        peakTheme: themes[d.peakIdx].key,
+        peakThemeZh: themes[d.peakIdx].zh,
+        peakThemeScore: d.peakThemeScore,
+        versatilityCount: d.versatilityCount,
+        versatilityLabel: `${d.versatilityCount}/${themeCount}`,
+        themeScores: d.themeScores,
+        bestPartners,
+        ...d.row.mergedFormIds ? { mergedFormIds: d.row.mergedFormIds } : {}
+      };
     });
     const pack = {
       themes,
@@ -29021,25 +30371,37 @@
       includePension: true,
       requireReadyNow: false
     });
+    const isBetterOwned = (a, b) => !b || a.rank > b.rank || a.rank === b.rank && a.level > b.level || a.rank === b.rank && a.level === b.level && a.shiny && !b.shiny;
     const bestOwnedById = /* @__PURE__ */ new Map();
     for (let i = 0; i < pool.length; i++) {
       const p = pool[i];
       const id = p.mon.id;
-      const rank = rankOf(rules, p.mon);
-      const level = Math.max(1, Math.floor(Number(p.mon.level) || 1));
-      const shiny = Boolean(p.mon.shiny);
-      const prev = bestOwnedById.get(id);
-      if (!prev || rank > prev.rank || rank === prev.rank && level > prev.level || rank === prev.rank && level === prev.level && shiny && !prev.shiny) {
-        bestOwnedById.set(id, { rank, level, shiny, where: p.where });
+      const cand = {
+        rank: rankOf(rules, p.mon),
+        level: Math.max(1, Math.floor(Number(p.mon.level) || 1)),
+        shiny: Boolean(p.mon.shiny),
+        where: p.where
+      };
+      if (isBetterOwned(cand, bestOwnedById.get(id))) {
+        bestOwnedById.set(id, cand);
       }
     }
     let ownedCount = 0;
     let ownedMaxCount = 0;
     const entries = basePack.entries.map((st) => {
-      const owned = bestOwnedById.get(st.speciesId);
+      let owned = bestOwnedById.get(st.speciesId);
+      if (st.mergedFormIds && st.mergedFormIds.length > 0) {
+        for (let k = 0; k < st.mergedFormIds.length; k++) {
+          const alt = bestOwnedById.get(st.mergedFormIds[k]);
+          if (alt && isBetterOwned(alt, owned)) {
+            owned = alt;
+          }
+        }
+      }
+      const { mergedFormIds: _dropMerged, ...publicFields } = st;
       if (!owned) {
         return {
-          ...st,
+          ...publicFields,
           ownershipStatus: "unowned",
           ownershipLabel: "未拥有",
           ownedRank: 0,
@@ -29052,7 +30414,7 @@
       const isMax = owned.rank >= maxRank && owned.level >= maxLevel;
       if (isMax) ownedMaxCount += 1;
       return {
-        ...st,
+        ...publicFields,
         ownershipStatus: isMax ? "owned_max" : "owned_upgrade",
         ownershipLabel: isMax ? `已拥有满配${owned.shiny ? " ✦" : ""}` : `已有 ${owned.rank} 阶 Lv.${owned.level}${owned.shiny ? " ✦" : ""}`,
         ownedRank: owned.rank,
@@ -29089,10 +30451,53 @@
     bloc: "daily",
     tower: "tower"
   };
+  function describeUnownedAcquireMethod(rules, speciesId, ownedBaseIds, megaZoneIdSet) {
+    const baseId = baseOf(rules, speciesId) || speciesId;
+    const baseName = zhMonName(rules, baseId);
+    const hasBase = ownedBaseIds.has(baseId);
+    const isMega = isMegaId(rules, speciesId);
+    const isPlate = isPlateFormSpecies(rules, speciesId);
+    if (isPlate && hasBase) {
+      return "已有本体，换石板即可";
+    }
+    if (isMega && hasBase) {
+      return megaZoneIdSet.has(speciesId) ? "已有本体，刷超级石或打对应周二团即可" : "已有本体，刷超级石即可";
+    }
+    if (isMega) {
+      if (isQuestTradeLockedSpecies(rules, baseId)) {
+        return megaZoneIdSet.has(speciesId) ? `先通过任务 / 活动入手「${baseName}」，再打对应周二团或刷超级石` : `先通过任务 / 活动入手「${baseName}」，再刷超级石`;
+      }
+      if (!isWorldTradableSpecies(rules, baseId)) {
+        return megaZoneIdSet.has(speciesId) ? `先通过传说捕获 / 活动入手「${baseName}」，再打对应周二团或刷超级石` : `先通过传说捕获 / 活动入手「${baseName}」，再刷超级石`;
+      }
+      return megaZoneIdSet.has(speciesId) ? `先捕获或世界交换入手「${baseName}」，再打对应周二团或刷超级石` : `先捕获或世界交换入手「${baseName}」，再刷超级石`;
+    }
+    if (isQuestTradeLockedSpecies(rules, speciesId)) {
+      return "任务 / 活动获取";
+    }
+    if (!isWorldTradableSpecies(rules, speciesId)) {
+      return megaZoneIdSet.has(speciesId) ? "对应周二团 / 传说捕获获取" : "传说捕获 / 活动获取";
+    }
+    return "捕获或世界交换入手";
+  }
   function buildTrainingRoadView(params) {
     const { save, rules, ugCandidates, strengthRank, daily, boss, tower, friendAdvisor } = params;
     const maxRank = rules.config.UNDERGROUND.RANK_MAX || 5;
     const maxLevel = rules.config.MAX_LEVEL || 100;
+    const megaZoneIdSet = new Set(rules.zones.mega.map((z) => z.id));
+    const fullPool = getAvailablePool(save, rules, {
+      includeUnderground: true,
+      includePension: true,
+      requireReadyNow: false
+    });
+    const ownedBaseIds = /* @__PURE__ */ new Set();
+    for (let i = 0; i < fullPool.length; i++) {
+      const id = fullPool[i].mon.id;
+      ownedBaseIds.add(id);
+      const b = baseOf(rules, id);
+      if (b > 0) ownedBaseIds.add(b);
+    }
+    const ownedEvoAncestors = buildOwnedEvoAncestorSet(rules, ownedBaseIds);
     const bySpecies = /* @__PURE__ */ new Map();
     const upsertStep = (input) => {
       const contrib = {
@@ -29121,6 +30526,7 @@
     const tue = boss.tuesdayRaid;
     const tueWinGain = Math.max(0, tue.targetTrack.winRatePct - tue.readyTrack.winRatePct);
     if (!tue.hasBaseMon && tue.baseSpeciesId > 0) {
+      const baseAcquire = isQuestTradeLockedSpecies(rules, tue.baseSpeciesId) ? `通过任务 / 活动入手「${tue.baseSpeciesName}」` : isWorldTradableSpecies(rules, tue.baseSpeciesId) ? `先捕获或世界交换入手「${tue.baseSpeciesName}」` : `通过传说捕获 / 活动入手「${tue.baseSpeciesName}」`;
       upsertStep({
         speciesId: tue.baseSpeciesId,
         name: tue.baseSpeciesName,
@@ -29129,7 +30535,7 @@
         mode: "boss",
         currentStateLabel: "未拥有前置本体",
         targetStateLabel: "获取本体解锁周二入场",
-        actionLabel: `先捕获或世界交换入手「${tue.baseSpeciesName}」`,
+        actionLabel: baseAcquire,
         benefit: `解锁周二超级团「${tue.bossName}」入场资格`,
         priorityAdd: 12e4
       });
@@ -29138,7 +30544,8 @@
       for (const m of tue.targetTrack.team) {
         if (m.owned && m.rank >= m.targetRank && m.level >= m.targetLevel) continue;
         const curState = m.owned ? `${m.rank} 阶 Lv.${m.level}` : "未拥有";
-        const act = m.owned ? formatStepLabel(m.rank, m.level, m.targetRank, m.targetLevel) : `先捕获或交换入手，再升至 ${m.targetRank} 阶 Lv.${m.targetLevel}`;
+        const acquirePrefix = describeUnownedAcquireMethod(rules, m.speciesId, ownedBaseIds, megaZoneIdSet);
+        const act = m.owned ? formatStepLabel(m.rank, m.level, m.targetRank, m.targetLevel) : `${acquirePrefix}，再升至 ${m.targetRank} 阶 Lv.${m.targetLevel}`;
         const winDesc = tueWinGain > 0 ? `周二超级团「${tue.bossName}」胜率预计从 ${tue.readyTrack.winRatePct}% 提升至 ${tue.targetTrack.winRatePct}%` : `补强周二超级团「${tue.bossName}」主力阵容（目标胜率 ${tue.targetTrack.winRatePct}%）`;
         upsertStep({
           speciesId: m.speciesId,
@@ -29238,12 +30645,7 @@
     if (!towerDone) {
       const nextMilestone = effectiveTop < 165 ? 165 : 200;
       const remFloors = Math.max(0, nextMilestone - effectiveTop);
-      const pool = getAvailablePool(save, rules, {
-        includeUnderground: true,
-        includePension: true,
-        requireReadyNow: false
-      });
-      const unmaxedTowerCands = pool.filter((p) => rankOf(rules, p.mon) < maxRank || (p.mon.level || 1) < maxLevel).map((p) => {
+      const unmaxedTowerCands = fullPool.filter((p) => rankOf(rules, p.mon) < maxRank || (p.mon.level || 1) < maxLevel).map((p) => {
         const d = rules.dex[p.mon.id];
         const b = d?.stats;
         const bst = b ? b.hp + b.atk + b.def + b.spa + b.spd + b.spe : 0;
@@ -29339,25 +30741,34 @@
         targetTab: ROAD_MODE_TAB[st.primaryMode]
       };
     });
-    const megaZoneIdSet = new Set(rules.zones.mega.map((z) => z.id));
     const rankById = /* @__PURE__ */ new Map();
     for (const e of strengthRank.entries) {
       rankById.set(e.speciesId, e);
     }
     const wishMap = /* @__PURE__ */ new Map();
-    const addWish = (speciesId, useCase, whyPart, scoreAdd) => {
-      const entry = rankById.get(speciesId);
+    const addWish = (rawSpeciesId, useCase, whyPart, scoreAdd) => {
+      const isInputMega = isMegaId(rules, rawSpeciesId);
+      const targetId = isInputMega ? baseOf(rules, rawSpeciesId) || rawSpeciesId : rawSpeciesId;
+      const baseId = baseOf(rules, targetId) || targetId;
+      if (!isWorldTradableSpecies(rules, targetId)) return;
+      if (ownedBaseIds.has(baseId) || ownedBaseIds.has(targetId)) return;
+      if (ownedEvoAncestors.has(baseId) || ownedEvoAncestors.has(targetId)) return;
+      const entry = rankById.get(targetId);
       if (!entry || entry.ownershipStatus !== "unowned") return;
-      const prev = wishMap.get(speciesId);
+      if (baseId !== targetId && wishMap.has(baseId)) return;
+      const forMegaName = isInputMega ? zhMonName(rules, rawSpeciesId) : null;
+      const prev = wishMap.get(targetId);
       if (!prev) {
-        wishMap.set(speciesId, {
-          speciesId,
+        wishMap.set(targetId, {
+          speciesId: targetId,
+          forMegaName,
           useCases: [useCase],
           whyParts: [whyPart],
           priorityScore: scoreAdd
         });
         return;
       }
+      if (!prev.forMegaName && forMegaName) prev.forMegaName = forMegaName;
       if (!prev.useCases.includes(useCase)) prev.useCases.push(useCase);
       if (!prev.whyParts.includes(whyPart)) prev.whyParts.push(whyPart);
       prev.priorityScore += scoreAdd + 1e3;
@@ -29402,16 +30813,30 @@
         62e3 - i * 1200 + Math.min(15e3, rec.selectedLevelYield.dailyMoneyGain)
       );
     }
-    for (const e of strengthRank.entries) {
-      if (e.ownershipStatus !== "unowned") continue;
-      if (e.tier !== "S" && e.tier !== "A") continue;
-      if (wishMap.size >= 30 && !wishMap.has(e.speciesId)) continue;
-      addWish(
-        e.speciesId,
-        `全图鉴 ${e.tier} 级地下主力（${e.versatilityLabel} 主题通用）`,
-        `综合分 ${e.totalScore}，在「${e.peakThemeZh}」表现突出（${e.peakThemeScore} 分）`,
-        (e.tier === "S" ? 5e4 : 35e3) + e.totalScore * 40 + e.versatilityCount * 800
-      );
+    const seenWishBaseIds = /* @__PURE__ */ new Set();
+    for (const id of wishMap.keys()) {
+      seenWishBaseIds.add(baseOf(rules, id) || id);
+    }
+    for (const pass of ["sa", "b"]) {
+      if (pass === "b" && wishMap.size >= 12) break;
+      for (const e of strengthRank.entries) {
+        if (e.ownershipStatus !== "unowned") continue;
+        if (!isWorldTradableSpecies(rules, e.speciesId)) continue;
+        const bId = baseOf(rules, e.speciesId) || e.speciesId;
+        if (ownedBaseIds.has(bId) || ownedEvoAncestors.has(bId) || ownedEvoAncestors.has(e.speciesId)) continue;
+        if (seenWishBaseIds.has(bId) && !wishMap.has(e.speciesId)) continue;
+        const isSA = e.tier === "S" || e.tier === "A";
+        if (pass === "sa" && !isSA) continue;
+        if (pass === "b" && e.tier !== "B") continue;
+        if (wishMap.size >= 30 && !wishMap.has(e.speciesId)) continue;
+        addWish(
+          e.speciesId,
+          isSA ? `全图鉴 ${e.tier} 级可交换地下主力（${e.versatilityLabel} 主题通用）` : `可世界交换高价值补缺（B 级 · 最高「${e.peakThemeZh}」）`,
+          `综合分 ${e.totalScore}，在「${e.peakThemeZh}」表现突出（${e.peakThemeScore} 分）`,
+          (e.tier === "S" ? 5e4 : e.tier === "A" ? 35e3 : 2e4) + e.totalScore * 40 + e.versatilityCount * 800
+        );
+        seenWishBaseIds.add(bId);
+      }
     }
     const sortedWishes = [...wishMap.values()].sort((a, b) => {
       const ea = rankById.get(a.speciesId);
@@ -29422,14 +30847,7 @@
       const e = rankById.get(w.speciesId);
       const baseSpeciesId = baseOf(rules, e.speciesId) || e.speciesId;
       const baseSpeciesName = zhMonName(rules, baseSpeciesId);
-      let acquireMethod = "世界交换";
-      if (megaZoneIdSet.has(e.speciesId)) {
-        acquireMethod = "周二超级团捕获";
-      } else if (e.isMega) {
-        acquireMethod = `世界交换「${baseSpeciesName}」后超级进化`;
-      } else if (e.isLegend) {
-        acquireMethod = "传说捕获或世界交换";
-      }
+      const acquireMethod = w.forMegaName ? `世界交换「${baseSpeciesName}」后刷超级石进化` : "世界交换";
       const whyWorth = w.whyParts.slice(0, 2).join("；");
       assertHudCopyCompliance(
         `${e.name} ${acquireMethod} ${whyWorth} ${w.useCases.join(" ")}`,
@@ -29441,8 +30859,8 @@
         name: e.name,
         baseSpeciesId,
         baseSpeciesName,
-        isMega: e.isMega,
-        isLegend: e.isLegend,
+        isMega: false,
+        isLegend: false,
         tier: e.tier,
         totalScore: e.totalScore,
         versatilityCount: e.versatilityCount,
@@ -29455,7 +30873,7 @@
       };
     });
     const headline = steps.length > 0 ? `全局培养主线共 ${steps.length} 步，当前第 1 步优先处理「${steps[0].name}」（${steps[0].primaryModeLabel}）` : "现有全部核心玩法主力均已满阶满级，可直接按愿望清单补充新图鉴主力";
-    const wishlistHeadline = tradeWishlist.length > 0 ? `共筛选出 ${tradeWishlist.length} 只高收益未拥有目标，首选关注「${tradeWishlist[0].name}」` : "高梯度核心宝可梦已全部收集齐全";
+    const wishlistHeadline = tradeWishlist.length > 0 ? `共筛选出 ${tradeWishlist.length} 只可世界交换的未拥有目标，首选关注「${tradeWishlist[0].name}」` : "当前高价值可交换进化线已基本收齐";
     assertHudCopyCompliance(`${headline} ${wishlistHeadline}`, "trainingRoad.headline");
     return {
       steps,
@@ -30235,6 +31653,153 @@
     return parts.join("");
   }
 
+  // src/ui/dashboard/planner_and_friends.ts
+  var FRIEND_LV_LABELS = {
+    1: "1级 好朋友",
+    2: "2级 超级朋友",
+    3: "3级 非常好",
+    4: "4级 最好朋友"
+  };
+  function recScopeTags(rec) {
+    const tags = [];
+    if (rec.floorGain > 0 || rec.selectedLevelYield.dailyMoneyGain > 0) tags.push("ug");
+    if (rec.raidGapTypes.length > 0) tags.push("raid");
+    if (tags.length === 0) tags.push("ug");
+    return tags;
+  }
+  function renderPlannerTrainCard(item, expanded, zh) {
+    const monName = locMon(item.speciesId, item.name, zh);
+    const rankCls = `pc-planner-train-card--rank${item.rankOrder}`;
+    const badgeCls = item.tagTone === "gold" ? "pc-planner-badge pc-planner-badge--gold" : item.tagTone === "blue" ? "pc-planner-badge pc-planner-badge--blue" : "pc-planner-badge pc-planner-badge--green";
+    const safeMoneyGain = Math.max(0, Math.round(item.dailyMoneyGain));
+    const safeShardsGain = Math.max(0, Math.round(item.dailyShardsGain));
+    const safeGeodeGain = Math.max(0, Number(item.dailyLv4GeodeGain) || 0);
+    const moneyText = safeMoneyGain > 0 ? `多 ${fmtInt2(safeMoneyGain)} 金币` : "提升推进效率";
+    const geodeText = safeGeodeGain > 0 ? `多 ${safeGeodeGain.toFixed(2)} 颗晶洞` : safeShardsGain > 0 ? `多 ${fmtInt2(safeShardsGain)} 碎片/天` : "增强多主题战力";
+    return `<button type="button" class="pc-planner-train-card ${rankCls}" data-planner-train-id="${item.speciesId}" aria-expanded="${expanded ? "true" : "false"}"><div class="pc-dash-item-head"><span class="pc-dash-item-title">${escapeDashboardHtml(`#${item.rankOrder} ${monName}${item.shiny ? "✦" : ""}`)}</span><span class="${badgeCls}">${escapeDashboardHtml(item.tag)}</span></div><div class="pc-planner-mini-metrics"><div class="pc-planner-mini-box"><small>日均地下金币增量</small><strong>${escapeDashboardHtml(moneyText)}</strong></div><div class="pc-planner-mini-box"><small>日均晶洞与碎片</small><strong>${escapeDashboardHtml(geodeText)}</strong></div></div><p class="pc-dash-sub"><strong>${escapeDashboardHtml(item.stepLabel)}</strong> · ${hLoc(item.summary, zh)}</p><div class="pc-planner-detail"${expanded ? "" : " hidden"}>${hLoc(item.detail, zh)}</div></button>`;
+  }
+  function renderPlannerGapCard(gap, zh) {
+    const badgeCls = gap.badgeTone === "danger" ? "pc-planner-badge pc-planner-badge--red" : gap.badgeTone === "warn" ? "pc-planner-badge pc-planner-badge--gold" : gap.badgeTone === "ok" ? "pc-planner-badge pc-planner-badge--green" : gap.badgeTone === "muted" ? "pc-planner-badge pc-planner-badge--slate" : "pc-planner-badge pc-planner-badge--blue";
+    return `<article class="pc-planner-gap-card" data-planner-gap="${escapeDashboardAttr(gap.id)}"><div class="pc-dash-item-head"><span class="pc-dash-item-title">${hLoc(gap.title, zh)}</span><span class="${badgeCls}">${hLoc(gap.badgeText, zh)}</span></div>` + renderProgressBar(gap.progressPct, 100, gap.progressPct >= 100) + `<p class="pc-dash-sub">${hLoc(gap.desc, zh)}</p></article>`;
+  }
+  function renderPlannerOverviewSection(overview, advisor, selectedLv, advisorScope, expandedTrainId, expandedAdvisorId, zh) {
+    const defaultOpenTrainId = expandedTrainId === void 0 ? overview.trainTop3[0]?.speciesId ?? null : expandedTrainId;
+    const topRecs = advisor.recommendations.slice(0, 5);
+    const defaultOpenAdvId = expandedAdvisorId === void 0 ? topRecs[0]?.speciesId ?? null : expandedAdvisorId;
+    const trainBody = overview.trainTop3.length > 0 ? `<div class="pc-planner-top3" data-planner-top3="1">${overview.trainTop3.map((item) => renderPlannerTrainCard(item, defaultOpenTrainId === item.speciesId, zh)).join("")}</div>` : `<article class="pc-dash-card" data-planner-top3="1"><p class="pc-dash-sub">${hLoc(overview.headline, zh)}</p></article>`;
+    const gapsBody = `<div class="pc-planner-gaps" data-planner-gaps="1">${overview.modeGaps.map((g) => renderPlannerGapCard(g, zh)).join("")}</div>`;
+    const lvBtns = [1, 2, 3, 4].map((lv) => {
+      const pct = advisor.levelLootBonusPct[lv] ?? 0;
+      const isActive = lv === selectedLv;
+      return `<button type="button" class="pc-dash-lv-btn${isActive ? " is-active" : ""}" data-friend-level="${lv}" aria-pressed="${isActive ? "true" : "false"}">${escapeDashboardHtml(`${FRIEND_LV_LABELS[lv]}（加成 ${pct}%）`)}</button>`;
+    });
+    const scopeBtns = [
+      { id: "all", label: "全部推荐" },
+      { id: "ug", label: "地下收益" },
+      { id: "raid", label: "团战缺口" }
+    ].map((sc) => {
+      const isActive = advisorScope === sc.id;
+      return `<button type="button" class="pc-planner-scope-btn${isActive ? " is-active" : ""}" data-advisor-scope="${sc.id}" aria-pressed="${isActive ? "true" : "false"}">${escapeDashboardHtml(sc.label)}</button>`;
+    });
+    const advRows = topRecs.map((rec, idx) => {
+      const monName = locMon(rec.speciesId, rec.name, zh);
+      const sel = selectedLv === 1 ? rec.level1Yield : selectedLv === 4 ? rec.level4Yield : rec.selectedLevelYield;
+      const tags = recScopeTags(rec);
+      const hiddenByScope = advisorScope !== "all" && !tags.includes(advisorScope);
+      const scopeLabel = rec.raidGapTypes.length > 0 && rec.floorGain > 0 ? "地下与团战双优" : rec.raidGapTypes.length > 0 ? "补强团战缺口" : "地下通道最缺";
+      const rep = rec.replacesMember;
+      const repText = rep ? `替代：${locMon(rep.id, rep.name, zh)}${rep.shiny ? "✦" : ""}（${rep.rank} 阶）` : "直接补强空缺位";
+      const isOpen = defaultOpenAdvId === rec.speciesId;
+      const l1 = rec.level1Yield;
+      const l4 = rec.level4Yield;
+      const safeSelMoney = Math.max(0, Math.round(sel.dailyMoneyGain));
+      const safeSelShards = Math.max(0, Number(sel.dailyShardsGain) || 0);
+      const safeL1Money = Math.max(0, Math.round(l1.dailyMoneyGain));
+      const safeL4Money = Math.max(0, Math.round(l4.dailyMoneyGain));
+      const advSubText = rec.floorGain > 0 ? `${rec.bestThemeZh}多推 ${rec.floorGain} 层 · ${repText}` : rec.raidGapTypes.length > 0 ? safeSelMoney > 0 ? `主要用于补强团战阵容 · ${rec.bestThemeZh}靠亲密加成提收益` : `主要用于补强团战阵容（覆盖 ${rec.raidGapTypes.slice(0, 3).map((t) => typeZh(t)).join("、")}系缺口）` : `${rec.bestThemeZh}靠亲密加成提收益 · ${repText}`;
+      const advMainGainText = safeSelMoney > 0 ? `日均多 ${fmtInt2(safeSelMoney)} 金币` : rec.raidGapTypes.length > 0 ? "补强团战主力" : "稳定提升战利品";
+      const advSubGainText = safeSelShards > 0 ? `多 ${safeSelShards} 碎片/天 · 亲密 ${sel.friendshipLevel} 级` : `亲密 ${sel.friendshipLevel} 级（加成 ${sel.lootBonusPct}%）`;
+      return `<button type="button" class="pc-planner-adv-row" data-planner-adv-id="${rec.speciesId}" data-adv-scope-tags="${tags.join(",")}" aria-expanded="${isOpen ? "true" : "false"}"${hiddenByScope ? " hidden" : ""}><div class="pc-planner-adv-main"><span class="pc-planner-adv-idx${idx === 0 ? " pc-planner-adv-idx--top1" : ""}">${idx + 1}</span><div class="pc-planner-adv-body"><div class="pc-planner-adv-info"><div class="pc-planner-adv-name">${escapeDashboardHtml(`5 阶闪光 ${monName}✦ `)}<span class="pc-planner-badge pc-planner-badge--slate">${escapeDashboardHtml(scopeLabel)}</span></div><div class="pc-dash-sub">${escapeDashboardHtml(advSubText)}</div></div><div class="pc-planner-adv-gain"><strong>${escapeDashboardHtml(advMainGainText)}</strong><span>${escapeDashboardHtml(advSubGainText)}</span></div></div></div><div class="pc-planner-adv-expand"${isOpen ? "" : " hidden"}><strong>为什么值得专门去加这类好友：</strong>${hLoc(rec.reason, zh)}（1 级初识日均多 ${fmtInt2(safeL1Money)} 金币，4 级满亲密日均多 ${fmtInt2(safeL4Money)} 金币。）</div></button>`;
+    });
+    const advSection = `<section class="pc-planner-advisor-box" data-planner-friend-advisor="1"><div class="pc-planner-sec-head"><h2 class="pc-planner-sec-title">③ 建议去加哪些好友（5 阶闪光出借收益估算）</h2><span class="pc-planner-sec-sub">亲密加成覆盖金币与碎片（不含晶洞）</span></div><div class="pc-planner-advisor-controls"><div class="pc-dash-lv-bar" role="group" aria-label="亲密度等级切换">${lvBtns.join("")}</div><div class="pc-planner-scope-bar" role="group" aria-label="玩法筛选">${scopeBtns.join("")}<button type="button" class="pc-dash-btn" data-jump-tab="friendAdvisor">${escapeDashboardHtml(`查看全部 ${advisor.recommendations.length} 只推荐`)}</button></div></div>` + (advRows.length > 0 ? `<div class="pc-planner-adv-list">${advRows.join("")}</div>` : '<p class="pc-dash-sub">你现有阵容已经很强，暂未发现明显更高收益的外部借怪目标。</p>') + `</section>`;
+    return `<section class="pc-planner-overview" data-planner-overview="1" aria-label="长线培养总览与好友顾问"><div class="pc-planner-sec-head"><h2 class="pc-planner-sec-title">① 今日优先培养 Top 3</h2><span class="pc-planner-sec-sub">点击卡片展开替换明细 · 按最新存档实算</span></div>` + trainBody + `<div class="pc-planner-sec-head"><h2 class="pc-planner-sec-title">② 四大玩法距离下一级收益缺口</h2><span class="pc-planner-sec-sub">地下通道 · 糖果工厂 · 方块首领 · 团战与对战塔</span></div>` + gapsBody + advSection + `<div class="pc-planner-divider"><h2 class="pc-planner-sec-title">地下通道实时派队详情</h2><span class="pc-planner-sec-sub">下方保留完整按序领派步骤与各通道状态</span></div></section>`;
+  }
+  function renderFriendRecCard(rec, selectedLv, advisorScope, zh) {
+    const monName = locMon(rec.speciesId, rec.name, zh);
+    const typeTags = rec.types.map((t) => typeZh(t)).join(" / ");
+    const regLabel = regionZh(rec.originRegion);
+    const sel = selectedLv === 1 ? rec.level1Yield : selectedLv === 4 ? rec.level4Yield : rec.selectedLevelYield;
+    const l1 = rec.level1Yield;
+    const l4 = rec.level4Yield;
+    const rep = rec.replacesMember;
+    const repText = rep ? `替代你当前的 ${locMon(rep.id, rep.name, zh)}${rep.shiny ? " ✦" : ""}（Lv.${rep.level} · ${rep.rank} 阶）` : "直接补强空缺位";
+    const secondPart = rec.secondThemeZh ? ` · 次适配：${rec.secondThemeZh}` : "";
+    const raidGapPart = rec.raidGapTypes.length > 0 ? ` · 补齐异色团缺口：${rec.raidGapTypes.map((t) => typeZh(t)).join("、")}系` : "";
+    const tags = recScopeTags(rec);
+    const hiddenByScope = advisorScope !== "all" && !tags.includes(advisorScope);
+    const safeSelMoney = Math.max(0, Math.round(sel.dailyMoneyGain));
+    const safeSelShards = Math.max(0, Number(sel.dailyShardsGain) || 0);
+    const rawSelGeodes = Number(sel.dailyGeodesGain) || 0;
+    const selGeodesText = rawSelGeodes > 0 ? `+${rawSelGeodes}` : String(rawSelGeodes);
+    const safeSelNetPct = Math.max(0, Number(sel.dailyNetGainPct) || 0);
+    const safeL1Money = Math.max(0, Math.round(l1.dailyMoneyGain));
+    const safeL1NetPct = Math.max(0, Number(l1.dailyNetGainPct) || 0);
+    const safeL4Money = Math.max(0, Math.round(l4.dailyMoneyGain));
+    const safeL4NetPct = Math.max(0, Number(l4.dailyNetGainPct) || 0);
+    const safeSingleMoney = Math.max(0, Math.round(sel.singleRunMoneyGain));
+    const safeSingleShards = Math.max(0, Number(sel.singleRunShardsGain) || 0);
+    const bestFitPart = rec.floorGain > 0 ? `最适配：${rec.bestThemeZh}（${rec.baseFloors} → ${rec.withFriendFloors} 层，多推 ${rec.floorGain} 层）` : rec.raidGapTypes.length > 0 ? `主要用于补强团战阵容（地下${rec.bestThemeZh}约 ${rec.withFriendFloors} 层）` : `最适配：${rec.bestThemeZh}（约 ${rec.withFriendFloors} 层，靠亲密加成提收益）`;
+    const moneyPill = safeSelMoney > 0 ? renderPill(`日均多拿 ${fmtInt2(safeSelMoney)} 金币`, "ok") : rec.raidGapTypes.length > 0 ? renderPill("补强团战阵容", "ok") : "";
+    const netPctPill = safeSelNetPct > 0 ? renderPill(`日均净增 ${safeSelNetPct}%`, "warn") : "";
+    return `<div class="pc-dash-item pc-dash-item--ok" data-friend-rec="${rec.speciesId}" data-adv-scope-tags="${tags.join(",")}"${hiddenByScope ? " hidden" : ""}><div class="pc-dash-item-head"><span class="pc-dash-item-title">${escapeDashboardHtml(`#${rec.rankOrder} 5 阶闪光 ${monName} ✦`)}</span><div class="pc-dash-badges">${moneyPill}${netPctPill}${renderPill(rec.regionUnlocked ? `${regLabel}可借` : `${regLabel}待通联盟`, rec.regionUnlocked ? "info" : "muted")}</div></div><p class="pc-dash-sub">${escapeDashboardHtml(`属性：${typeTags} · ${bestFitPart}${secondPart}${raidGapPart}`)}</p><p class="pc-dash-sub">${escapeDashboardHtml(`替代关系：${repText} · 预计每日借用 ${rec.expectedDailyUses} 次`)}</p><div class="pc-dash-metrics">${[
+      renderMetric(`当前亲密 ${sel.friendshipLevel} 级（加成 ${sel.lootBonusPct}%）`, `日均多 ${fmtInt2(safeSelMoney)} 币 / ${safeSelShards} 碎片 / 晶洞 ${selGeodesText}`),
+      renderMetric(`1 级初识对比（加成 ${l1.lootBonusPct}%）`, `日均多 ${fmtInt2(safeL1Money)} 币 · 净增 ${safeL1NetPct}%`),
+      renderMetric(`4 级满亲密对比（加成 ${l4.lootBonusPct}%）`, `日均多 ${fmtInt2(safeL4Money)} 币 · 净增 ${safeL4NetPct}%`),
+      renderMetric("单次探险净增", `${fmtInt2(safeSingleMoney)} 币 · ${safeSingleShards} 碎片`)
+    ].join("")}</div><p class="pc-dash-sub">${hLoc(rec.reason, zh)}</p></div>`;
+  }
+  function renderFriendAdvisorTab(advisor, selectedLv, advisorScope, zh) {
+    const parts = [];
+    const lvBtns = [1, 2, 3, 4].map((lv) => {
+      const pct = advisor.levelLootBonusPct[lv] ?? 0;
+      const isActive = lv === selectedLv;
+      return `<button type="button" class="pc-dash-lv-btn${isActive ? " is-active" : ""}" data-friend-level="${lv}" aria-pressed="${isActive ? "true" : "false"}">${escapeDashboardHtml(`亲密 ${lv} 级（加成 ${pct}%）`)}</button>`;
+    });
+    const scopeBtns = [
+      { id: "all", label: "全部推荐" },
+      { id: "ug", label: "地下收益" },
+      { id: "raid", label: "团战缺口" }
+    ].map((sc) => {
+      const isActive = advisorScope === sc.id;
+      return `<button type="button" class="pc-planner-scope-btn${isActive ? " is-active" : ""}" data-advisor-scope="${sc.id}" aria-pressed="${isActive ? "true" : "false"}">${escapeDashboardHtml(sc.label)}</button>`;
+    });
+    const syncingHint = selectedLv !== advisor.friendshipLevel ? `<p class="pc-dash-sub">${escapeDashboardHtml(`正在按亲密 ${selectedLv} 级刷新收益数据，下方先展示当前结果与 1 级 / 4 级对比。`)}</p>` : "";
+    parts.push(
+      `<article class="pc-dash-card" data-friend-level-switcher="1"><div class="pc-dash-card-head"><h2 class="pc-dash-card-title">选择好友亲密度等级</h2>${renderPill(`当前查看：亲密 ${selectedLv} 级`, "warn")}</div><div class="pc-dash-lv-bar" role="group" aria-label="亲密度等级切换">${lvBtns.join("")}</div><div class="pc-planner-scope-bar" role="group" aria-label="玩法筛选">${scopeBtns.join("")}</div>` + syncingHint + `<p class="pc-dash-sub">${hLoc(advisor.headline, zh)}</p></article>`
+    );
+    const weakStr = advisor.weakThemesZh.length > 0 ? advisor.weakThemesZh.join("、") : "各主题均衡";
+    const raidGapStr = advisor.raidGapTypes.length > 0 ? advisor.raidGapTypes.map((t) => typeZh(t)).join("、") : "主流属性覆盖完整";
+    const baselineChips = advisor.themeBaselines.map(
+      (tb) => renderMetric(
+        `${tb.themeZh}通道${tb.isWeakTheme ? "（短板）" : ""}`,
+        `预计 ${tb.estFloors} 层`
+      )
+    );
+    parts.push(
+      `<article class="pc-dash-card"><div class="pc-dash-card-head"><h2 class="pc-dash-card-title">你的地下通道短板与借怪配额</h2>${renderPill(`同好友每日限借 ${advisor.friendDailyCap} 次`, "info")}</div><div class="pc-dash-metrics">${[
+        renderMetric("每日探险总配额", `${advisor.perDayQuota} 次`),
+        renderMetric("优先补强主题", weakStr),
+        renderMetric("异色团进攻缺口", raidGapStr),
+        renderMetric("精评候选物种", `${advisor.evaluatedCount} / ${advisor.stage1TotalScanned} 种`)
+      ].join("")}</div>` + (baselineChips.length > 0 ? `<div class="pc-dash-metrics">${baselineChips.join("")}</div>` : "") + `</article>`
+    );
+    const recCards = advisor.recommendations.map((rec) => renderFriendRecCard(rec, selectedLv, advisorScope, zh));
+    parts.push(
+      `<article class="pc-dash-card" data-friend-recs="1"><div class="pc-dash-card-head"><h2 class="pc-dash-card-title">建议加好友的 5 阶闪光出借怪 Top 榜</h2>${renderPill(`共 ${recCards.length} 只推荐`, "ok")}</div>` + (recCards.length > 0 ? `<div class="pc-dash-list">${recCards.join("")}</div>` : '<p class="pc-dash-sub">你现有阵容已经很强，暂未发现明显更高收益的外部借怪目标。</p>') + `</article>`
+    );
+    return parts.join("");
+  }
+
   // src/ui/dashboard/underground.ts
   var RANK_DEFAULT_VISIBLE_LIMIT = 60;
   function normalizeUgSubView(raw) {
@@ -30249,18 +31814,42 @@
     if (raw === "owned" || raw === "unowned") return raw;
     return "all";
   }
-  function renderUgSubNav(activeSubView, vm) {
+  function renderUgSubNav(activeSubView, vm, mode) {
     const effectiveSub = normalizeUgSubView(activeSubView);
+    const isRankOverlay = mode === "rank_overlay";
     const roadMeta = vm.trainingRoad ? `主线 ${vm.trainingRoad.steps.length} 步 · 愿望 ${vm.trainingRoad.tradeWishlist.length} 只` : "跨玩法培养顺序";
-    const items = [
-      { id: "overview", title: "今日总览与地下", meta: `已派 ${vm.ug.sent}/${vm.ug.perDay} 次` },
+    const overviewMeta = isRankOverlay ? vm.plannerOverview ? `优先培养 Top ${vm.plannerOverview.trainTop3.length} · ${vm.plannerOverview.modeGaps.length} 项缺口` : "按最新存档实算" : `已派 ${vm.ug.sent}/${vm.ug.perDay} 次`;
+    const items = isRankOverlay ? [
+      { id: "overview", title: "今日培养建议与欠缺项", meta: overviewMeta },
+      { id: "road", title: "长期培养主线与愿望清单", meta: roadMeta }
+    ] : [
+      { id: "overview", title: "今日总览与地下", meta: overviewMeta },
       { id: "road", title: "培养主线与愿望清单", meta: roadMeta }
     ];
     const btns = items.map((it) => {
       const isActive = it.id === effectiveSub;
-      return `<button type="button" class="pc-ug-subbtn${isActive ? " is-active" : ""}" data-ug-subview="${it.id}" aria-pressed="${isActive ? "true" : "false"}"><span class="pc-ug-subbtn-title">${escapeDashboardHtml(it.title)}</span><span class="pc-ug-subbtn-meta">${escapeDashboardHtml(it.meta)}</span></button>`;
+      const overlayAttr = isRankOverlay ? ` data-dash-ug-sub="${it.id}"` : "";
+      return `<button type="button" class="pc-ug-subbtn${isActive ? " is-active" : ""}" data-ug-subview="${it.id}"${overlayAttr} aria-pressed="${isActive ? "true" : "false"}"><span class="pc-ug-subbtn-title">${escapeDashboardHtml(it.title)}</span><span class="pc-ug-subbtn-meta">${escapeDashboardHtml(it.meta)}</span></button>`;
     });
     return `<div class="pc-ug-subnav" role="group" aria-label="规划子视图切换" data-ug-subnav="1">${btns.join("")}</div>`;
+  }
+  function renderUgRankOverlayPanel(vm, opts, zh) {
+    const effectiveSub = normalizeUgSubView(opts.ugSubView);
+    const subNavHtml = renderUgSubNav(effectiveSub, vm, "rank_overlay");
+    if (effectiveSub === "road") {
+      const roadHtml = vm.trainingRoad ? renderTrainingRoadSection(vm.trainingRoad, zh) : '<article class="pc-dash-card"><p class="pc-dash-sub">当前暂无长期培养主线数据，请刷新存档后重试。</p></article>';
+      return subNavHtml + roadHtml;
+    }
+    const overviewHtml = vm.plannerOverview ? renderPlannerOverviewSection(
+      vm.plannerOverview,
+      vm.friendAdvisor,
+      opts.selectedFriendLv,
+      opts.advisorScope,
+      opts.expandedTrainId,
+      opts.expandedAdvisorId,
+      zh
+    ) : '<article class="pc-dash-card"><p class="pc-dash-sub">当前暂无今日培养建议数据，请刷新存档后重试。</p></article>';
+    return subNavHtml + overviewHtml;
   }
   var RANK_SORT_OPTIONS = [
     { id: "total", label: "按综合总分" },
@@ -30507,153 +32096,6 @@
     });
     parts.push(
       `<article class="pc-dash-card"><div class="pc-dash-card-head"><h2 class="pc-dash-card-title">各通道实时状态</h2></div><div class="pc-dash-grid">${slotCards.join("")}</div></article>`
-    );
-    return parts.join("");
-  }
-
-  // src/ui/dashboard/planner_and_friends.ts
-  var FRIEND_LV_LABELS = {
-    1: "1级 好朋友",
-    2: "2级 超级朋友",
-    3: "3级 非常好",
-    4: "4级 最好朋友"
-  };
-  function recScopeTags(rec) {
-    const tags = [];
-    if (rec.floorGain > 0 || rec.selectedLevelYield.dailyMoneyGain > 0) tags.push("ug");
-    if (rec.raidGapTypes.length > 0) tags.push("raid");
-    if (tags.length === 0) tags.push("ug");
-    return tags;
-  }
-  function renderPlannerTrainCard(item, expanded, zh) {
-    const monName = locMon(item.speciesId, item.name, zh);
-    const rankCls = `pc-planner-train-card--rank${item.rankOrder}`;
-    const badgeCls = item.tagTone === "gold" ? "pc-planner-badge pc-planner-badge--gold" : item.tagTone === "blue" ? "pc-planner-badge pc-planner-badge--blue" : "pc-planner-badge pc-planner-badge--green";
-    const safeMoneyGain = Math.max(0, Math.round(item.dailyMoneyGain));
-    const safeShardsGain = Math.max(0, Math.round(item.dailyShardsGain));
-    const safeGeodeGain = Math.max(0, Number(item.dailyLv4GeodeGain) || 0);
-    const moneyText = safeMoneyGain > 0 ? `多 ${fmtInt2(safeMoneyGain)} 金币` : "提升推进效率";
-    const geodeText = safeGeodeGain > 0 ? `多 ${safeGeodeGain.toFixed(2)} 颗晶洞` : safeShardsGain > 0 ? `多 ${fmtInt2(safeShardsGain)} 碎片/天` : "增强多主题战力";
-    return `<button type="button" class="pc-planner-train-card ${rankCls}" data-planner-train-id="${item.speciesId}" aria-expanded="${expanded ? "true" : "false"}"><div class="pc-dash-item-head"><span class="pc-dash-item-title">${escapeDashboardHtml(`#${item.rankOrder} ${monName}${item.shiny ? "✦" : ""}`)}</span><span class="${badgeCls}">${escapeDashboardHtml(item.tag)}</span></div><div class="pc-planner-mini-metrics"><div class="pc-planner-mini-box"><small>日均地下金币增量</small><strong>${escapeDashboardHtml(moneyText)}</strong></div><div class="pc-planner-mini-box"><small>日均晶洞与碎片</small><strong>${escapeDashboardHtml(geodeText)}</strong></div></div><p class="pc-dash-sub"><strong>${escapeDashboardHtml(item.stepLabel)}</strong> · ${hLoc(item.summary, zh)}</p><div class="pc-planner-detail"${expanded ? "" : " hidden"}>${hLoc(item.detail, zh)}</div></button>`;
-  }
-  function renderPlannerGapCard(gap, zh) {
-    const badgeCls = gap.badgeTone === "danger" ? "pc-planner-badge pc-planner-badge--red" : gap.badgeTone === "warn" ? "pc-planner-badge pc-planner-badge--gold" : gap.badgeTone === "ok" ? "pc-planner-badge pc-planner-badge--green" : gap.badgeTone === "muted" ? "pc-planner-badge pc-planner-badge--slate" : "pc-planner-badge pc-planner-badge--blue";
-    return `<article class="pc-planner-gap-card" data-planner-gap="${escapeDashboardAttr(gap.id)}"><div class="pc-dash-item-head"><span class="pc-dash-item-title">${hLoc(gap.title, zh)}</span><span class="${badgeCls}">${hLoc(gap.badgeText, zh)}</span></div>` + renderProgressBar(gap.progressPct, 100, gap.progressPct >= 100) + `<p class="pc-dash-sub">${hLoc(gap.desc, zh)}</p></article>`;
-  }
-  function renderPlannerOverviewSection(overview, advisor, selectedLv, advisorScope, expandedTrainId, expandedAdvisorId, zh) {
-    const defaultOpenTrainId = expandedTrainId === void 0 ? overview.trainTop3[0]?.speciesId ?? null : expandedTrainId;
-    const topRecs = advisor.recommendations.slice(0, 5);
-    const defaultOpenAdvId = expandedAdvisorId === void 0 ? topRecs[0]?.speciesId ?? null : expandedAdvisorId;
-    const trainBody = overview.trainTop3.length > 0 ? `<div class="pc-planner-top3" data-planner-top3="1">${overview.trainTop3.map((item) => renderPlannerTrainCard(item, defaultOpenTrainId === item.speciesId, zh)).join("")}</div>` : `<article class="pc-dash-card" data-planner-top3="1"><p class="pc-dash-sub">${hLoc(overview.headline, zh)}</p></article>`;
-    const gapsBody = `<div class="pc-planner-gaps" data-planner-gaps="1">${overview.modeGaps.map((g) => renderPlannerGapCard(g, zh)).join("")}</div>`;
-    const lvBtns = [1, 2, 3, 4].map((lv) => {
-      const pct = advisor.levelLootBonusPct[lv] ?? 0;
-      const isActive = lv === selectedLv;
-      return `<button type="button" class="pc-dash-lv-btn${isActive ? " is-active" : ""}" data-friend-level="${lv}" aria-pressed="${isActive ? "true" : "false"}">${escapeDashboardHtml(`${FRIEND_LV_LABELS[lv]}（加成 ${pct}%）`)}</button>`;
-    });
-    const scopeBtns = [
-      { id: "all", label: "全部推荐" },
-      { id: "ug", label: "地下收益" },
-      { id: "raid", label: "团战缺口" }
-    ].map((sc) => {
-      const isActive = advisorScope === sc.id;
-      return `<button type="button" class="pc-planner-scope-btn${isActive ? " is-active" : ""}" data-advisor-scope="${sc.id}" aria-pressed="${isActive ? "true" : "false"}">${escapeDashboardHtml(sc.label)}</button>`;
-    });
-    const advRows = topRecs.map((rec, idx) => {
-      const monName = locMon(rec.speciesId, rec.name, zh);
-      const sel = selectedLv === 1 ? rec.level1Yield : selectedLv === 4 ? rec.level4Yield : rec.selectedLevelYield;
-      const tags = recScopeTags(rec);
-      const hiddenByScope = advisorScope !== "all" && !tags.includes(advisorScope);
-      const scopeLabel = rec.raidGapTypes.length > 0 && rec.floorGain > 0 ? "地下与团战双优" : rec.raidGapTypes.length > 0 ? "补强团战缺口" : "地下通道最缺";
-      const rep = rec.replacesMember;
-      const repText = rep ? `替代：${locMon(rep.id, rep.name, zh)}${rep.shiny ? "✦" : ""}（${rep.rank} 阶）` : "直接补强空缺位";
-      const isOpen = defaultOpenAdvId === rec.speciesId;
-      const l1 = rec.level1Yield;
-      const l4 = rec.level4Yield;
-      const safeSelMoney = Math.max(0, Math.round(sel.dailyMoneyGain));
-      const safeSelShards = Math.max(0, Number(sel.dailyShardsGain) || 0);
-      const safeL1Money = Math.max(0, Math.round(l1.dailyMoneyGain));
-      const safeL4Money = Math.max(0, Math.round(l4.dailyMoneyGain));
-      const advSubText = rec.floorGain > 0 ? `${rec.bestThemeZh}多推 ${rec.floorGain} 层 · ${repText}` : rec.raidGapTypes.length > 0 ? safeSelMoney > 0 ? `主要用于补强团战阵容 · ${rec.bestThemeZh}靠亲密加成提收益` : `主要用于补强团战阵容（覆盖 ${rec.raidGapTypes.slice(0, 3).map((t) => typeZh(t)).join("、")}系缺口）` : `${rec.bestThemeZh}靠亲密加成提收益 · ${repText}`;
-      const advMainGainText = safeSelMoney > 0 ? `日均多 ${fmtInt2(safeSelMoney)} 金币` : rec.raidGapTypes.length > 0 ? "补强团战主力" : "稳定提升战利品";
-      const advSubGainText = safeSelShards > 0 ? `多 ${safeSelShards} 碎片/天 · 亲密 ${sel.friendshipLevel} 级` : `亲密 ${sel.friendshipLevel} 级（加成 ${sel.lootBonusPct}%）`;
-      return `<button type="button" class="pc-planner-adv-row" data-planner-adv-id="${rec.speciesId}" data-adv-scope-tags="${tags.join(",")}" aria-expanded="${isOpen ? "true" : "false"}"${hiddenByScope ? " hidden" : ""}><div class="pc-planner-adv-main"><span class="pc-planner-adv-idx${idx === 0 ? " pc-planner-adv-idx--top1" : ""}">${idx + 1}</span><div class="pc-planner-adv-body"><div class="pc-planner-adv-info"><div class="pc-planner-adv-name">${escapeDashboardHtml(`5 阶闪光 ${monName}✦ `)}<span class="pc-planner-badge pc-planner-badge--slate">${escapeDashboardHtml(scopeLabel)}</span></div><div class="pc-dash-sub">${escapeDashboardHtml(advSubText)}</div></div><div class="pc-planner-adv-gain"><strong>${escapeDashboardHtml(advMainGainText)}</strong><span>${escapeDashboardHtml(advSubGainText)}</span></div></div></div><div class="pc-planner-adv-expand"${isOpen ? "" : " hidden"}><strong>为什么值得专门去加这类好友：</strong>${hLoc(rec.reason, zh)}（1 级初识日均多 ${fmtInt2(safeL1Money)} 金币，4 级满亲密日均多 ${fmtInt2(safeL4Money)} 金币。）</div></button>`;
-    });
-    const advSection = `<section class="pc-planner-advisor-box" data-planner-friend-advisor="1"><div class="pc-planner-sec-head"><h2 class="pc-planner-sec-title">③ 建议去加哪些好友（5 阶闪光出借收益估算）</h2><span class="pc-planner-sec-sub">亲密加成覆盖金币与碎片（不含晶洞）</span></div><div class="pc-planner-advisor-controls"><div class="pc-dash-lv-bar" role="group" aria-label="亲密度等级切换">${lvBtns.join("")}</div><div class="pc-planner-scope-bar" role="group" aria-label="玩法筛选">${scopeBtns.join("")}<button type="button" class="pc-dash-btn" data-jump-tab="friendAdvisor">${escapeDashboardHtml(`查看全部 ${advisor.recommendations.length} 只推荐`)}</button></div></div>` + (advRows.length > 0 ? `<div class="pc-planner-adv-list">${advRows.join("")}</div>` : '<p class="pc-dash-sub">你现有阵容已经很强，暂未发现明显更高收益的外部借怪目标。</p>') + `</section>`;
-    return `<section class="pc-planner-overview" data-planner-overview="1" aria-label="长线培养总览与好友顾问"><div class="pc-planner-sec-head"><h2 class="pc-planner-sec-title">① 今日优先培养 Top 3</h2><span class="pc-planner-sec-sub">点击卡片展开替换明细 · 按最新存档实算</span></div>` + trainBody + `<div class="pc-planner-sec-head"><h2 class="pc-planner-sec-title">② 四大玩法距离下一级收益缺口</h2><span class="pc-planner-sec-sub">地下通道 · 糖果工厂 · 方块首领 · 团战与对战塔</span></div>` + gapsBody + advSection + `<div class="pc-planner-divider"><h2 class="pc-planner-sec-title">地下通道实时派队详情</h2><span class="pc-planner-sec-sub">下方保留完整按序领派步骤与各通道状态</span></div></section>`;
-  }
-  function renderFriendRecCard(rec, selectedLv, advisorScope, zh) {
-    const monName = locMon(rec.speciesId, rec.name, zh);
-    const typeTags = rec.types.map((t) => typeZh(t)).join(" / ");
-    const regLabel = regionZh(rec.originRegion);
-    const sel = selectedLv === 1 ? rec.level1Yield : selectedLv === 4 ? rec.level4Yield : rec.selectedLevelYield;
-    const l1 = rec.level1Yield;
-    const l4 = rec.level4Yield;
-    const rep = rec.replacesMember;
-    const repText = rep ? `替代你当前的 ${locMon(rep.id, rep.name, zh)}${rep.shiny ? " ✦" : ""}（Lv.${rep.level} · ${rep.rank} 阶）` : "直接补强空缺位";
-    const secondPart = rec.secondThemeZh ? ` · 次适配：${rec.secondThemeZh}` : "";
-    const raidGapPart = rec.raidGapTypes.length > 0 ? ` · 补齐异色团缺口：${rec.raidGapTypes.map((t) => typeZh(t)).join("、")}系` : "";
-    const tags = recScopeTags(rec);
-    const hiddenByScope = advisorScope !== "all" && !tags.includes(advisorScope);
-    const safeSelMoney = Math.max(0, Math.round(sel.dailyMoneyGain));
-    const safeSelShards = Math.max(0, Number(sel.dailyShardsGain) || 0);
-    const rawSelGeodes = Number(sel.dailyGeodesGain) || 0;
-    const selGeodesText = rawSelGeodes > 0 ? `+${rawSelGeodes}` : String(rawSelGeodes);
-    const safeSelNetPct = Math.max(0, Number(sel.dailyNetGainPct) || 0);
-    const safeL1Money = Math.max(0, Math.round(l1.dailyMoneyGain));
-    const safeL1NetPct = Math.max(0, Number(l1.dailyNetGainPct) || 0);
-    const safeL4Money = Math.max(0, Math.round(l4.dailyMoneyGain));
-    const safeL4NetPct = Math.max(0, Number(l4.dailyNetGainPct) || 0);
-    const safeSingleMoney = Math.max(0, Math.round(sel.singleRunMoneyGain));
-    const safeSingleShards = Math.max(0, Number(sel.singleRunShardsGain) || 0);
-    const bestFitPart = rec.floorGain > 0 ? `最适配：${rec.bestThemeZh}（${rec.baseFloors} → ${rec.withFriendFloors} 层，多推 ${rec.floorGain} 层）` : rec.raidGapTypes.length > 0 ? `主要用于补强团战阵容（地下${rec.bestThemeZh}约 ${rec.withFriendFloors} 层）` : `最适配：${rec.bestThemeZh}（约 ${rec.withFriendFloors} 层，靠亲密加成提收益）`;
-    const moneyPill = safeSelMoney > 0 ? renderPill(`日均多拿 ${fmtInt2(safeSelMoney)} 金币`, "ok") : rec.raidGapTypes.length > 0 ? renderPill("补强团战阵容", "ok") : "";
-    const netPctPill = safeSelNetPct > 0 ? renderPill(`日均净增 ${safeSelNetPct}%`, "warn") : "";
-    return `<div class="pc-dash-item pc-dash-item--ok" data-friend-rec="${rec.speciesId}" data-adv-scope-tags="${tags.join(",")}"${hiddenByScope ? " hidden" : ""}><div class="pc-dash-item-head"><span class="pc-dash-item-title">${escapeDashboardHtml(`#${rec.rankOrder} 5 阶闪光 ${monName} ✦`)}</span><div class="pc-dash-badges">${moneyPill}${netPctPill}${renderPill(rec.regionUnlocked ? `${regLabel}可借` : `${regLabel}待通联盟`, rec.regionUnlocked ? "info" : "muted")}</div></div><p class="pc-dash-sub">${escapeDashboardHtml(`属性：${typeTags} · ${bestFitPart}${secondPart}${raidGapPart}`)}</p><p class="pc-dash-sub">${escapeDashboardHtml(`替代关系：${repText} · 预计每日借用 ${rec.expectedDailyUses} 次`)}</p><div class="pc-dash-metrics">${[
-      renderMetric(`当前亲密 ${sel.friendshipLevel} 级（加成 ${sel.lootBonusPct}%）`, `日均多 ${fmtInt2(safeSelMoney)} 币 / ${safeSelShards} 碎片 / 晶洞 ${selGeodesText}`),
-      renderMetric(`1 级初识对比（加成 ${l1.lootBonusPct}%）`, `日均多 ${fmtInt2(safeL1Money)} 币 · 净增 ${safeL1NetPct}%`),
-      renderMetric(`4 级满亲密对比（加成 ${l4.lootBonusPct}%）`, `日均多 ${fmtInt2(safeL4Money)} 币 · 净增 ${safeL4NetPct}%`),
-      renderMetric("单次探险净增", `${fmtInt2(safeSingleMoney)} 币 · ${safeSingleShards} 碎片`)
-    ].join("")}</div><p class="pc-dash-sub">${hLoc(rec.reason, zh)}</p></div>`;
-  }
-  function renderFriendAdvisorTab(advisor, selectedLv, advisorScope, zh) {
-    const parts = [];
-    const lvBtns = [1, 2, 3, 4].map((lv) => {
-      const pct = advisor.levelLootBonusPct[lv] ?? 0;
-      const isActive = lv === selectedLv;
-      return `<button type="button" class="pc-dash-lv-btn${isActive ? " is-active" : ""}" data-friend-level="${lv}" aria-pressed="${isActive ? "true" : "false"}">${escapeDashboardHtml(`亲密 ${lv} 级（加成 ${pct}%）`)}</button>`;
-    });
-    const scopeBtns = [
-      { id: "all", label: "全部推荐" },
-      { id: "ug", label: "地下收益" },
-      { id: "raid", label: "团战缺口" }
-    ].map((sc) => {
-      const isActive = advisorScope === sc.id;
-      return `<button type="button" class="pc-planner-scope-btn${isActive ? " is-active" : ""}" data-advisor-scope="${sc.id}" aria-pressed="${isActive ? "true" : "false"}">${escapeDashboardHtml(sc.label)}</button>`;
-    });
-    const syncingHint = selectedLv !== advisor.friendshipLevel ? `<p class="pc-dash-sub">${escapeDashboardHtml(`正在按亲密 ${selectedLv} 级刷新收益数据，下方先展示当前结果与 1 级 / 4 级对比。`)}</p>` : "";
-    parts.push(
-      `<article class="pc-dash-card" data-friend-level-switcher="1"><div class="pc-dash-card-head"><h2 class="pc-dash-card-title">选择好友亲密度等级</h2>${renderPill(`当前查看：亲密 ${selectedLv} 级`, "warn")}</div><div class="pc-dash-lv-bar" role="group" aria-label="亲密度等级切换">${lvBtns.join("")}</div><div class="pc-planner-scope-bar" role="group" aria-label="玩法筛选">${scopeBtns.join("")}</div>` + syncingHint + `<p class="pc-dash-sub">${hLoc(advisor.headline, zh)}</p></article>`
-    );
-    const weakStr = advisor.weakThemesZh.length > 0 ? advisor.weakThemesZh.join("、") : "各主题均衡";
-    const raidGapStr = advisor.raidGapTypes.length > 0 ? advisor.raidGapTypes.map((t) => typeZh(t)).join("、") : "主流属性覆盖完整";
-    const baselineChips = advisor.themeBaselines.map(
-      (tb) => renderMetric(
-        `${tb.themeZh}通道${tb.isWeakTheme ? "（短板）" : ""}`,
-        `预计 ${tb.estFloors} 层`
-      )
-    );
-    parts.push(
-      `<article class="pc-dash-card"><div class="pc-dash-card-head"><h2 class="pc-dash-card-title">你的地下通道短板与借怪配额</h2>${renderPill(`同好友每日限借 ${advisor.friendDailyCap} 次`, "info")}</div><div class="pc-dash-metrics">${[
-        renderMetric("每日探险总配额", `${advisor.perDayQuota} 次`),
-        renderMetric("优先补强主题", weakStr),
-        renderMetric("异色团进攻缺口", raidGapStr),
-        renderMetric("精评候选物种", `${advisor.evaluatedCount} / ${advisor.stage1TotalScanned} 种`)
-      ].join("")}</div>` + (baselineChips.length > 0 ? `<div class="pc-dash-metrics">${baselineChips.join("")}</div>` : "") + `</article>`
-    );
-    const recCards = advisor.recommendations.map((rec) => renderFriendRecCard(rec, selectedLv, advisorScope, zh));
-    parts.push(
-      `<article class="pc-dash-card" data-friend-recs="1"><div class="pc-dash-card-head"><h2 class="pc-dash-card-title">建议加好友的 5 阶闪光出借怪 Top 榜</h2>${renderPill(`共 ${recCards.length} 只推荐`, "ok")}</div>` + (recCards.length > 0 ? `<div class="pc-dash-list">${recCards.join("")}</div>` : '<p class="pc-dash-sub">你现有阵容已经很强，暂未发现明显更高收益的外部借怪目标。</p>') + `</article>`
     );
     return parts.join("");
   }
@@ -30959,34 +32401,55 @@
     if (!props.vm) return props.errorMessage ? "error" : "computing";
     return "ready";
   }
-  function buildTabsList(vm, mailbox) {
-    if (vm && vm.tabs.length > 0) {
-      if (mailbox && mailbox.unreadCount > 0) {
-        return vm.tabs.map(
-          (t) => t.id === "tools" ? { ...t, badgeText: `未读 ${mailbox.unreadCount} · ${t.badgeText}`, badgeTone: "danger" } : t
-        );
-      }
-      return vm.tabs;
-    }
-    return VALID_TAB_IDS.map((id) => ({
+  var RANK_OVERLAY_TAB_IDS = ["strengthRank", "ug", "friendAdvisor"];
+  function buildTabsList(vm, mailbox, isRankOverlay = false) {
+    const baseTabs = vm && vm.tabs.length > 0 ? mailbox && mailbox.unreadCount > 0 ? vm.tabs.map(
+      (t) => t.id === "tools" ? { ...t, badgeText: `未读 ${mailbox.unreadCount} · ${t.badgeText}`, badgeTone: "danger" } : t
+    ) : vm.tabs : VALID_TAB_IDS.map((id) => ({
       id,
       title: TAB_FALLBACK_TITLES[id],
       badgeText: "等待数据",
       badgeTone: "info",
       summary: ""
     }));
+    if (!isRankOverlay) return baseTabs;
+    const byId = new Map(baseTabs.map((t) => [t.id, t]));
+    return RANK_OVERLAY_TAB_IDS.map((id) => {
+      const existing = byId.get(id);
+      if (id === "ug") {
+        const roadBadge = vm?.trainingRoad ? `主线 ${vm.trainingRoad.steps.length} 步` : vm?.plannerOverview ? `优先 Top ${vm.plannerOverview.trainTop3.length}` : "培养与练级";
+        return {
+          id: "ug",
+          title: "推荐培养",
+          badgeText: roadBadge,
+          badgeTone: existing?.badgeTone ?? "info",
+          summary: existing?.summary ?? ""
+        };
+      }
+      return existing ?? {
+        id,
+        title: TAB_FALLBACK_TITLES[id],
+        badgeText: "等待数据",
+        badgeTone: "info",
+        summary: ""
+      };
+    });
   }
   function renderDashboardHtml(props) {
     const state = resolveEnvelopeState(props);
+    const modeVal = props.mode ?? "full";
+    const isRankOverlay = modeVal === "rank_overlay";
+    const rootClass = isRankOverlay ? "pc-dash pc-dash-mode-rank-overlay" : "pc-dash";
     const title = props.title?.trim() || DEFAULT_DASHBOARD_TITLE;
-    const rawActiveTab = isValidTabId(props.activeTab) ? props.activeTab : "ug";
-    const activeTab = rawActiveTab === "ug" && props.ugSubView === "rank" ? "strengthRank" : rawActiveTab;
+    const rawActiveTab = isValidTabId(props.activeTab) ? props.activeTab : isRankOverlay ? "strengthRank" : "ug";
+    const normalizedTab = rawActiveTab === "ug" && props.ugSubView === "rank" ? "strengthRank" : rawActiveTab;
+    const activeTab = isRankOverlay && !RANK_OVERLAY_TAB_IDS.includes(normalizedTab) ? "strengthRank" : normalizedTab;
     const vm = props.vm;
     const zh = props.zh ?? null;
     const selectedFriendLv = normalizeFriendLv(props.friendshipLevel ?? vm?.friendAdvisor?.friendshipLevel, 4);
     const advisorScope = normalizeAdvisorScope(props.advisorScope);
     const showPastMarket = Boolean(props.showPastMarket);
-    const modeLabel = props.mode === "mac" ? "本机实时同步" : "离线加密看板";
+    const modeLabel = modeVal === "mac" ? "本机实时同步" : "离线加密看板";
     const stateBadge = state === "computing" ? renderPill("重新计算中", "warn") : state === "version_mismatch" ? renderPill("版本已更新", "danger") : state === "error" ? renderPill("加载出错", "danger") : renderPill(`${props.meta?.gameVersion || vm?.gameVersion || ""} · 已就绪`.replace(/^\s*·\s*/, ""), "ok");
     const unreadPill = props.mailbox && props.mailbox.unreadCount > 0 ? renderPill(`信箱未读 ${props.mailbox.unreadCount}`, "danger") : "";
     const metaItems = [];
@@ -30999,27 +32462,27 @@
     if (engVer) metaItems.push(`引擎：${engVer}`);
     if (props.meta?.syncSource) metaItems.push(`来源：${props.meta.syncSource}`);
     const metaHtml = metaItems.length > 0 ? `<div class="pc-dash-meta-row">${metaItems.map((m) => `<span>${escapeDashboardHtml(m)}</span>`).join("")}</div>` : "";
-    const extraActionsHtml = props.extraActions && props.extraActions.length > 0 ? `<div class="pc-dash-actions">${props.extraActions.map(
+    const extraActionsHtml = !isRankOverlay && props.extraActions && props.extraActions.length > 0 ? `<div class="pc-dash-actions">${props.extraActions.map(
       (a) => `<button type="button" class="pc-dash-btn${a.primary ? " pc-dash-btn--primary" : ""}" data-dash-action="${escapeDashboardAttr(a.id)}"${a.disabled ? " disabled" : ""}>${escapeDashboardHtml(a.label)}</button>`
     ).join("")}</div>` : "";
-    const headerHtml = props.compactHeader === true ? metaHtml || extraActionsHtml ? `<header class="pc-dash-header pc-dash-header--compact" data-dash-compact-header="1">${metaHtml}${extraActionsHtml}</header>` : "" : `<header class="pc-dash-header"><div class="pc-dash-head-top"><h1 class="pc-dash-brand">${escapeDashboardHtml(title)}</h1><div class="pc-dash-badges">${renderPill(modeLabel, "info")}${stateBadge}${unreadPill}</div></div>` + metaHtml + extraActionsHtml + `</header>`;
+    const headerHtml = isRankOverlay ? "" : props.compactHeader === true ? metaHtml || extraActionsHtml ? `<header class="pc-dash-header pc-dash-header--compact" data-dash-compact-header="1">${metaHtml}${extraActionsHtml}</header>` : "" : `<header class="pc-dash-header"><div class="pc-dash-head-top"><h1 class="pc-dash-brand">${escapeDashboardHtml(title)}</h1><div class="pc-dash-badges">${renderPill(modeLabel, "info")}${stateBadge}${unreadPill}</div></div>` + metaHtml + extraActionsHtml + `</header>`;
     if (state === "version_mismatch") {
       const msg = props.meta?.staleVersionBanner || props.errorMessage || "检测到游戏版本已更新，已暂停显示旧版本阵容，请更新游戏规则或点下方按钮重新加载。";
       const bodyHtml = `<section class="pc-dash-banner pc-dash-banner--danger" role="alert" data-dash-state="version_mismatch"><div class="pc-dash-banner-title">游戏版本已更新，已暂停显示旧阵容</div><p class="pc-dash-banner-text">${hLoc(msg, zh)}</p><div class="pc-dash-actions"><button type="button" class="pc-dash-btn pc-dash-btn--primary" data-dash-action="retry">重新加载并计算</button></div></section>`;
-      return `<div class="pc-dash" data-dash-mode="${escapeDashboardAttr(props.mode)}" data-dash-envelope="version_mismatch">${headerHtml}${bodyHtml}</div>`;
+      return `<div class="${rootClass}" data-dash-mode="${escapeDashboardAttr(modeVal)}" data-dash-envelope="version_mismatch">${headerHtml}${bodyHtml}</div>`;
     }
     if (state === "computing") {
       const bodyHtml = `<section class="pc-dash-skeleton" role="status" aria-live="polite" data-dash-state="computing"><div class="pc-dash-spinner"></div><div class="pc-dash-banner-title">正在按最新存档重新计算配队与路线…</div><p class="pc-dash-sub">为避免展示过期旧阵容，计算完成前暂不显示旧推荐，马上就好。</p><div class="pc-dash-skel-bars"><div class="pc-dash-skel-bar" style="width:92%"></div><div class="pc-dash-skel-bar" style="width:76%"></div><div class="pc-dash-skel-bar" style="width:84%"></div></div></section>`;
-      return `<div class="pc-dash" data-dash-mode="${escapeDashboardAttr(props.mode)}" data-dash-envelope="computing">${headerHtml}${bodyHtml}</div>`;
+      return `<div class="${rootClass}" data-dash-mode="${escapeDashboardAttr(modeVal)}" data-dash-envelope="computing">${headerHtml}${bodyHtml}</div>`;
     }
     if (state === "error" || !vm) {
       const msg = props.errorMessage || "当前暂时没拿到计算结果，请点下方按钮重试一下。";
       const bodyHtml = `<section class="pc-dash-banner pc-dash-banner--danger" role="alert" data-dash-state="error"><div class="pc-dash-banner-title">暂时没有打开数据</div><p class="pc-dash-banner-text">${hLoc(msg, zh)}</p><div class="pc-dash-actions"><button type="button" class="pc-dash-btn pc-dash-btn--primary" data-dash-action="retry">重新尝试</button></div></section>`;
-      return `<div class="pc-dash" data-dash-mode="${escapeDashboardAttr(props.mode)}" data-dash-envelope="error">${headerHtml}${bodyHtml}</div>`;
+      return `<div class="${rootClass}" data-dash-mode="${escapeDashboardAttr(modeVal)}" data-dash-envelope="error">${headerHtml}${bodyHtml}</div>`;
     }
     const staleNote = props.meta?.staleVersionBanner ? `<section class="pc-dash-banner pc-dash-banner--danger" role="alert"><div class="pc-dash-banner-title">版本提醒</div><p class="pc-dash-banner-text">${hLoc(props.meta.staleVersionBanner, zh)}</p></section>` : "";
-    const noticesHtml = renderNoticesSection(vm.notices, zh);
-    const tabs = buildTabsList(vm, props.mailbox);
+    const noticesHtml = isRankOverlay ? "" : renderNoticesSection(vm.notices, zh);
+    const tabs = buildTabsList(vm, props.mailbox, isRankOverlay);
     const tabBtns = tabs.map((t) => {
       const isActive = t.id === activeTab;
       return `<button type="button" role="tab" class="pc-dash-tab${isActive ? " is-active" : ""}" data-dash-tab="${escapeDashboardAttr(t.id)}" aria-selected="${isActive ? "true" : "false"}"><span class="pc-dash-tab-title">${escapeDashboardHtml(t.title)}</span><span class="pc-dash-tab-badge">${hLoc(t.badgeText, zh)}</span></button>`;
@@ -31028,20 +32491,34 @@
     let panelInner = "";
     if (activeTab === "ug") {
       const ugSubView = normalizeUgSubView(props.ugSubView);
-      const subNavHtml = renderUgSubNav(ugSubView, vm);
-      if (ugSubView === "road" && vm.trainingRoad) {
-        panelInner = subNavHtml + renderTrainingRoadSection(vm.trainingRoad, zh);
-      } else {
-        const overviewHtml = vm.plannerOverview ? renderPlannerOverviewSection(
-          vm.plannerOverview,
-          vm.friendAdvisor,
-          selectedFriendLv,
-          advisorScope,
-          props.expandedTrainId,
-          props.expandedAdvisorId,
+      if (isRankOverlay) {
+        panelInner = renderUgRankOverlayPanel(
+          vm,
+          {
+            ugSubView,
+            selectedFriendLv,
+            advisorScope,
+            expandedTrainId: props.expandedTrainId,
+            expandedAdvisorId: props.expandedAdvisorId
+          },
           zh
-        ) : "";
-        panelInner = subNavHtml + overviewHtml + renderUgTab(vm.ug, zh);
+        );
+      } else {
+        const subNavHtml = renderUgSubNav(ugSubView, vm);
+        if (ugSubView === "road" && vm.trainingRoad) {
+          panelInner = subNavHtml + renderTrainingRoadSection(vm.trainingRoad, zh);
+        } else {
+          const overviewHtml = vm.plannerOverview ? renderPlannerOverviewSection(
+            vm.plannerOverview,
+            vm.friendAdvisor,
+            selectedFriendLv,
+            advisorScope,
+            props.expandedTrainId,
+            props.expandedAdvisorId,
+            zh
+          ) : "";
+          panelInner = subNavHtml + overviewHtml + renderUgTab(vm.ug, zh);
+        }
       }
     } else if (activeTab === "daily") {
       panelInner = renderDailyTab(vm.daily, zh);
@@ -31078,12 +32555,28 @@
       panelInner = renderToolsTab(vm.tools, showPastMarket, props.mailbox, zh);
     }
     const panelHtml = `<section class="pc-dash-panel" role="tabpanel" data-dash-active-tab="${escapeDashboardAttr(activeTab)}" data-dash-state="ready">${panelInner}</section>`;
-    return `<div class="pc-dash" data-dash-mode="${escapeDashboardAttr(props.mode)}" data-dash-envelope="ready">${headerHtml}${staleNote}${noticesHtml}${navHtml}${panelHtml}</div>`;
+    return `<div class="${rootClass}" data-dash-mode="${escapeDashboardAttr(modeVal)}" data-dash-envelope="ready">${headerHtml}${staleNote}${noticesHtml}${navHtml}${panelHtml}</div>`;
   }
 
   // src/ui/dashboard/mount.ts
+  var RANK_OVERLAY_TAB_IDS2 = ["strengthRank", "ug", "friendAdvisor"];
+  function isTabAllowedForMode(tab, mode) {
+    if (mode === "rank_overlay") {
+      return RANK_OVERLAY_TAB_IDS2.includes(tab);
+    }
+    return true;
+  }
+  function normalizeTabForMode(rawTab, mode, fallback) {
+    const isOverlay = mode === "rank_overlay";
+    const defaultTab = isOverlay ? "strengthRank" : "ug";
+    const candidate = isValidTabId(rawTab) ? rawTab : fallback && isTabAllowedForMode(fallback, mode) ? fallback : defaultTab;
+    if (isOverlay && !RANK_OVERLAY_TAB_IDS2.includes(candidate)) {
+      return "strengthRank";
+    }
+    return candidate;
+  }
   function mountDashboard(container, initialProps, handlers = {}) {
-    const initRawTab = isValidTabId(initialProps.activeTab) ? initialProps.activeTab : "ug";
+    const initRawTab = normalizeTabForMode(initialProps.activeTab, initialProps.mode);
     const initFromLegacyRank = initRawTab === "ug" && initialProps.ugSubView === "rank";
     let state = {
       ...initialProps,
@@ -31175,7 +32668,8 @@
       const prevRankSearch = container.querySelector("[data-rank-search]");
       const prevBossList = container.querySelector(".pc-boss-list");
       const prevBossListScrollTop = prevBossList ? prevBossList.scrollTop : 0;
-      const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+      const rootNode = typeof container.getRootNode === "function" ? container.getRootNode() : null;
+      const activeEl = rootNode && "activeElement" in rootNode ? rootNode.activeElement : typeof document !== "undefined" ? document.activeElement : null;
       const wasFocused = prevInput !== null && activeEl === prevInput;
       const wasBossSearchFocused = prevBossSearch !== null && activeEl === prevBossSearch;
       const wasRankSearchFocused = prevRankSearch !== null && activeEl === prevRankSearch;
@@ -31254,7 +32748,7 @@
       const tabEl = target.closest("[data-dash-tab]");
       if (tabEl && container.contains(tabEl)) {
         const rawTab = tabEl.getAttribute("data-dash-tab");
-        if (isValidTabId(rawTab) && rawTab !== state.activeTab) {
+        if (isValidTabId(rawTab) && isTabAllowedForMode(rawTab, state.mode) && rawTab !== state.activeTab) {
           state = { ...state, activeTab: rawTab };
           render();
           handlers.onTabChange?.(rawTab);
@@ -31265,7 +32759,7 @@
       if (jumpEl && container.contains(jumpEl)) {
         const rawJump = jumpEl.getAttribute("data-jump-tab");
         const rawTab = rawJump === "rank" ? "strengthRank" : rawJump;
-        if (isValidTabId(rawTab)) {
+        if (isValidTabId(rawTab) && isTabAllowedForMode(rawTab, state.mode)) {
           const needResetUgSub = rawTab === "ug" && normalizeUgSubView(state.ugSubView) !== "overview";
           if (rawTab !== state.activeTab || needResetUgSub) {
             const tabChanged = rawTab !== state.activeTab;
@@ -31329,9 +32823,9 @@
         handlers.onTogglePastMarket?.(nextShow);
         return;
       }
-      const ugSubEl = target.closest("[data-ug-subview]");
+      const ugSubEl = target.closest("[data-ug-subview], [data-dash-ug-sub]");
       if (ugSubEl && container.contains(ugSubEl)) {
-        const rawSub = ugSubEl.getAttribute("data-ug-subview");
+        const rawSub = ugSubEl.getAttribute("data-ug-subview") ?? ugSubEl.getAttribute("data-dash-ug-sub");
         if (rawSub === "rank") {
           if (state.activeTab !== "strengthRank") {
             state = { ...state, activeTab: "strengthRank", ugSubView: "overview" };
@@ -31503,7 +32997,8 @@
           lastMailDraftResetSeq = next.mailDraftResetSeq;
           mailDraft = "";
         }
-        let nextActiveTab = next.activeTab !== void 0 ? isValidTabId(next.activeTab) ? next.activeTab : isValidTabId(state.activeTab) ? state.activeTab : "ug" : isValidTabId(state.activeTab) ? state.activeTab : "ug";
+        const nextMode = next.mode !== void 0 ? next.mode : state.mode;
+        let nextActiveTab = next.activeTab !== void 0 ? normalizeTabForMode(next.activeTab, nextMode, isValidTabId(state.activeTab) ? state.activeTab : void 0) : normalizeTabForMode(state.activeTab, nextMode);
         let nextUgSubView = next.ugSubView !== void 0 ? next.ugSubView : state.ugSubView;
         if (nextActiveTab === "ug" && nextUgSubView === "rank") {
           nextActiveTab = "strengthRank";
@@ -31516,6 +33011,7 @@
         state = {
           ...state,
           ...next,
+          mode: nextMode,
           activeTab: nextActiveTab,
           ugSubView: nextUgSubView,
           friendshipLevel: nextFriendLv,
@@ -31524,10 +33020,10 @@
         render(shouldResetMailDraft);
       },
       getActiveTab() {
-        return isValidTabId(state.activeTab) ? state.activeTab : "ug";
+        return normalizeTabForMode(state.activeTab, state.mode);
       },
       setActiveTab(tab) {
-        if (destroyed || !isValidTabId(tab)) return;
+        if (destroyed || !isValidTabId(tab) || !isTabAllowedForMode(tab, state.mode)) return;
         if (state.activeTab !== tab) {
           state = { ...state, activeTab: tab };
           render();
@@ -32679,6 +34175,9 @@
       passes: opts.candyPasses ?? 1,
       soloRuns: opts.candySoloRuns ?? 1
     });
+    return buildDailySectionFromSolved(rules, daily);
+  }
+  function buildDailySectionFromSolved(rules, daily) {
     return {
       day: daily.day,
       autoSwitch: daily.autoSwitch,
@@ -32689,6 +34188,15 @@
         bossName: rules.dex[daily.bloc.boss]?.name ?? `#${daily.bloc.boss}`
       } : null
     };
+  }
+  function hasCustomDailySolverOpts(opts) {
+    return opts.candyRuns !== void 0 || opts.candyFinalRuns !== void 0 || opts.candyTopK !== void 0 || opts.candyPasses !== void 0 || opts.candySoloRuns !== void 0;
+  }
+  function resolveDailySection(rules, save, env, opts, dashboardVm) {
+    if (!hasCustomDailySolverOpts(opts) && dashboardVm.daily.solved) {
+      return buildDailySectionFromSolved(rules, dashboardVm.daily.solved);
+    }
+    return buildDailySection(rules, save, env, opts);
   }
   function buildTowerSection(rules, save, env, opts) {
     const tw = simulateTower(rules, save, env, {
@@ -32770,7 +34278,7 @@
     });
     const defaultRaidBossId = rules.zones.legend[0]?.id;
     const rawVm = buildDashboardViewModel(rawSave, rawPack, vmEnv, {
-      computeDailyTeams: opts.computeDailyTeams ?? false,
+      computeDailyTeams: opts.computeDailyTeams ?? true,
       friendshipLevel: opts.friendshipLevel ?? 4,
       friendAdvisorTopN: opts.friendAdvisorTopN ?? 15,
       ...defaultRaidBossId !== void 0 ? { shinyRaidQuery: { region: "kanto", bossId: defaultRaidBossId } } : {}
@@ -32876,16 +34384,16 @@
       onProgress?.("正在整理地下通道状态…", 3, 6);
       await yieldMacrotask();
       const underground = buildUndergroundSummary(save, rules, nowMs, currentParisDay);
-      onProgress?.("正在挑选今天的推荐阵容…", 4, 6);
+      onProgress?.("正在整理全看板视图（含每日阵容、超级石雷达与好友借怪榜）…", 4, 6);
       await yieldMacrotask();
-      const daily = buildDailySection(rules, save, env, opts);
-      onProgress?.("正在汇总首领与对战塔信息…", 5, 6);
+      const dashboardVm = buildGfDashboardVm(normalizedSave, plainPack, rules, req.env, clockOffsetMin, opts);
+      onProgress?.("正在汇总今天的推荐阵容…", 5, 6);
+      await yieldMacrotask();
+      const daily = resolveDailySection(rules, save, env, opts, dashboardVm);
+      onProgress?.("正在汇总首领与对战塔信息…", 6, 6);
       await yieldMacrotask();
       const bossSummary = buildBossSummary(rules, plainPack);
       const towerSummary = buildTowerSection(rules, save, env, opts);
-      onProgress?.("正在整理全看板视图（含超级石雷达与好友借怪榜）…", 6, 6);
-      await yieldMacrotask();
-      const dashboardVm = buildGfDashboardVm(normalizedSave, plainPack, rules, req.env, clockOffsetMin, opts);
       const payload = {
         schemaVersion: 1,
         engineVersion: env.engineVersion,
