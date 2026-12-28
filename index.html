@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>开心超人的宝可梦助手</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --gf-bg: #0f172a;
+      --gf-surface: #162033;
+      --gf-elev: #1d2a42;
+      --gf-soft: #243450;
+      --gf-border: #314566;
+      --gf-text: #f1f5f9;
+      --gf-muted: #a6b7d0;
+      --gf-accent: #d97706;
+      --gf-accent-bright: #f59e0b;
+      --gf-ok-bg: rgba(16, 185, 129, 0.16);
+      --gf-ok-border: rgba(52, 211, 153, 0.48);
+      --gf-ok-text: #d1fae5;
+      --gf-warn-bg: rgba(245, 158, 11, 0.18);
+      --gf-warn-border: rgba(251, 191, 36, 0.52);
+      --gf-warn-text: #fef3c7;
+      --gf-err-bg: rgba(239, 68, 68, 0.2);
+      --gf-err-border: rgba(248, 113, 113, 0.62);
+      --gf-err-text: #fee2e2;
+      --gf-radius: 12px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--gf-bg);
+      color: var(--gf-text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      line-height: 1.45;
+      overflow-x: clip;
+      -webkit-text-size-adjust: 100%;
+    }
+
+    .gf-page {
+      width: 100%;
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 10px 10px 32px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      overflow-x: clip;
+    }
+
+    .gf-page [hidden] {
+      display: none !important;
+    }
+
+    .gf-toolbar {
+      background: linear-gradient(135deg, #17253d 0%, #1e2f4d 100%);
+      border: 1px solid var(--gf-border);
+      border-radius: var(--gf-radius);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .gf-brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: nowrap;
+      min-width: 0;
+    }
+
+    .gf-title {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 800;
+      letter-spacing: 0.2px;
+      color: #fef3c7;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .gf-badge {
+      display: inline-flex;
+      align-items: center;
+      flex-shrink: 0;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      background: rgba(245, 158, 11, 0.16);
+      border: 1px solid rgba(251, 191, 36, 0.55);
+      color: #fde68a;
+      white-space: nowrap;
+    }
+
+    .gf-subtitle {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--gf-muted);
+    }
+
+    .gf-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .gf-btn {
+      appearance: none;
+      border: 1px solid var(--gf-border);
+      background: var(--gf-elev);
+      color: var(--gf-text);
+      border-radius: 10px;
+      padding: 6px 10px;
+      font-size: 12.5px;
+      font-weight: 700;
+      min-height: 44px;
+      min-width: 44px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      cursor: pointer;
+      text-decoration: none;
+      white-space: nowrap;
+    }
+
+    .gf-btn:hover:not(:disabled) {
+      border-color: rgba(251, 191, 36, 0.55);
+      background: var(--gf-soft);
+    }
+
+    .gf-btn:active {
+      transform: translateY(1px);
+    }
+
+    .gf-btn-primary {
+      background: var(--gf-accent);
+      border-color: var(--gf-accent-bright);
+      color: #fffbeb;
+    }
+
+    .gf-btn-primary:hover:not(:disabled) {
+      background: #b45309;
+    }
+
+    .gf-file-input {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+    }
+
+    .gf-drawer {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--gf-border);
+    }
+
+    .gf-textarea {
+      width: 100%;
+      min-height: 88px;
+      border: 1px solid var(--gf-border);
+      border-radius: 10px;
+      padding: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--gf-text);
+      background: var(--gf-bg);
+      resize: vertical;
+    }
+
+    .gf-notice {
+      border-radius: var(--gf-radius);
+      padding: 8px 12px;
+      font-size: 12.5px;
+      border: 1px solid var(--gf-border);
+      background: var(--gf-surface);
+      color: var(--gf-text);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      word-break: break-word;
+    }
+
+    .gf-notice-ok {
+      background: var(--gf-ok-bg);
+      border-color: var(--gf-ok-border);
+      color: var(--gf-ok-text);
+    }
+
+    .gf-notice-warn {
+      background: var(--gf-warn-bg);
+      border-color: var(--gf-warn-border);
+      color: var(--gf-warn-text);
+    }
+
+    .gf-notice-err {
+      background: var(--gf-err-bg);
+      border-color: var(--gf-err-border);
+      color: var(--gf-err-text);
+    }
+
+    .gf-body-host {
+      min-width: 0;
+    }
+
+    .gf-body-host .pc-dash {
+      padding: 0;
+      max-width: none;
+    }
+
+    .gf-footer {
+      text-align: center;
+      font-size: 12px;
+      color: var(--gf-muted);
+      padding: 6px 0 2px;
+    }
+
+    @media (min-width: 640px) {
+      .gf-page {
+        padding: 14px 16px 40px;
+        gap: 10px;
+      }
+
+      .gf-toolbar {
+        padding: 12px 14px;
+      }
+
+      .gf-title {
+        font-size: 20px;
+      }
+
+      .gf-btn {
+        padding: 8px 14px;
+        font-size: 13px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="gf-page" id="gf-app-root">
+    <header class="gf-toolbar">
+      <div class="gf-brand-row">
+        <h1 class="gf-title">开心超人的宝可梦助手</h1>
+        <span class="gf-badge" id="gf-mode-badge">准备就绪</span>
+      </div>
+      <div class="gf-actions">
+        <label class="gf-btn gf-btn-primary" for="gf-save-file">导入存档</label>
+        <input class="gf-file-input" id="gf-save-file" type="file" accept=".json,application/json" />
+        <button class="gf-btn" id="gf-refresh-btn" type="button">刷新记录</button>
+        <button class="gf-btn" id="gf-toggle-paste-btn" type="button">粘贴存档</button>
+        <button class="gf-btn" id="gf-bookmarklet-btn" type="button">Safari 书签</button>
+      </div>
+
+      <div class="gf-drawer" id="gf-paste-panel" hidden>
+        <textarea class="gf-textarea" id="gf-paste-input" placeholder="把导出的存档 JSON 粘贴到这里……"></textarea>
+        <div class="gf-actions">
+          <button class="gf-btn gf-btn-primary" id="gf-paste-submit-btn" type="button">开始计算</button>
+          <button class="gf-btn" id="gf-paste-cancel-btn" type="button">收起</button>
+        </div>
+      </div>
+
+      <div class="gf-drawer" id="gf-bookmarklet-panel" hidden>
+        <p class="gf-subtitle">Safari 一键复制游戏存档小工具（只读当前浏览器存档，不修改任何游戏数据）：</p>
+        <p class="gf-subtitle">1. 点下方「复制书签代码」；2. 在 Safari 收藏任意网页并编辑地址，粘贴代码保存为书签；3. 打开游戏页点该书签，回到本页点「粘贴存档」即可。</p>
+        <textarea class="gf-textarea" id="gf-bookmarklet-code" readonly rows="3"></textarea>
+        <div class="gf-actions">
+          <button class="gf-btn gf-btn-primary" id="gf-bookmarklet-copy-btn" type="button">复制书签代码</button>
+          <a class="gf-btn" id="gf-bookmarklet-link" href="#safari-bookmarklet">拖到书签栏：一键复制存档</a>
+          <button class="gf-btn" id="gf-bookmarklet-close-btn" type="button">收起</button>
+        </div>
+        <p class="gf-subtitle" id="gf-bookmarklet-status" aria-live="polite"></p>
+      </div>
+    </header>
+
+    <section id="gf-status-slot" aria-live="polite"></section>
+    <section class="gf-body-host" id="gf-body-slot"></section>
+
+    <footer class="gf-footer" id="gf-footer-slot">
+      开心超人的宝可梦助手 · 你的打开钥匙只留在当前浏览器里，绝不会发往任何服务器
+    </footer>
+  </main>
+  <script src="./app.js" defer></script>
+</body>
+</html>
