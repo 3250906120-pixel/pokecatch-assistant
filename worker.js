@@ -12851,7 +12851,10 @@
         weatherDamage = map;
       }
     }
-    const wCache = /* @__PURE__ */ Object.create(null);
+    const useTierCache = Boolean(spec._tierPlanCache && !normal && !shinyRaid);
+    const tierCache = useTierCache ? spec._tierPlanCache : null;
+    const wCache = tierCache?.wCache ?? /* @__PURE__ */ Object.create(null);
+    if (tierCache && !tierCache.wCache) tierCache.wCache = wCache;
     const W = (tp) => {
       let v = wCache[tp];
       if (v === void 0) {
@@ -12890,13 +12893,32 @@
     if (!rules.dex[boMon.id]) {
       throw new Error(`DEX missing boss id=${boMon.id}`);
     }
-    const bossRec = buildRec(boMon, false, 6);
-    const roadRec = road.map((m, i) => buildRec(m, true, i));
-    for (const A of roadRec) {
-      if (A.id === rules.dittoId) {
-        A.va = buildRec({ ...A.o, id: boMon.id }, true, 7);
-      }
+    let bossRec;
+    if (tierCache?.bossRec) {
+      bossRec = tierCache.bossRec;
+    } else {
+      bossRec = buildRec(boMon, false, 6);
+      if (tierCache) tierCache.bossRec = bossRec;
     }
+    const roadRec = road.map((m, i) => {
+      const u = m.uid;
+      if (tierCache && u) {
+        let baseRec = tierCache.recByUid.get(u);
+        if (!baseRec) {
+          baseRec = buildRec(m, true, i);
+          if (baseRec.id === rules.dittoId) {
+            baseRec.va = buildRec({ ...baseRec.o, id: boMon.id }, true, 7);
+          }
+          tierCache.recByUid.set(u, baseRec);
+        }
+        return baseRec.idx === i ? baseRec : { ...baseRec, idx: i };
+      }
+      const r = buildRec(m, true, i);
+      if (r.id === rules.dittoId) {
+        r.va = buildRec({ ...r.o, id: boMon.id }, true, 7);
+      }
+      return r;
+    });
     const enemyDmgMult = (isMch ? c.ENEMY_DAMAGE.wild ?? 0.85 : c.ENEMY_DAMAGE.static ?? 1) * (power || 1);
     const counterDmgMult = (c.ENEMY_DAMAGE.static ?? 1) * (power || 1);
     let ordered = roadRec.slice();
@@ -12930,11 +12952,21 @@
         const exp = dmg * (mv.acc ?? 100) / 100;
         return exp > 0 ? Math.max(1, hp / exp) : 1e3;
       };
-      ordered = roadRec.map((m, i) => ({
-        m,
-        i,
-        s: Math.log2(turnsToKo(bossRec, m, m.maxHp) / turnsToKo(m.va ?? m, bossRec, bossRec.maxHp))
-      })).sort((a, b) => b.s - a.s || a.i - b.i).map((x) => x.m);
+      ordered = roadRec.map((m, i) => {
+        let s;
+        if (tierCache && m.uid) {
+          const hit = tierCache.scoreByUid.get(m.uid);
+          if (hit !== void 0) {
+            s = hit;
+          } else {
+            s = Math.log2(turnsToKo(bossRec, m, m.maxHp) / turnsToKo(m.va ?? m, bossRec, bossRec.maxHp));
+            tierCache.scoreByUid.set(m.uid, s);
+          }
+        } else {
+          s = Math.log2(turnsToKo(bossRec, m, m.maxHp) / turnsToKo(m.va ?? m, bossRec, bossRec.maxHp));
+        }
+        return { m, i, s };
+      }).sort((a, b) => b.s - a.s || a.i - b.i).map((x) => x.m);
     }
     return {
       rules,
@@ -13055,7 +13087,86 @@
     const sr = new Array(8).fill(0);
     const dmgOut = new Array(plan.mons.length).fill(0);
     const tix = plan.road.map((o) => plan.mons.indexOf(o));
+    const pairCache = plan._pairCache ?? (plan._pairCache = /* @__PURE__ */ new Map());
+    const isCleanStatPair = (sA, sD) => (qa[sA] ?? 1) === 1 && (qs[sA] ?? 1) === 1 && (qd[sD] ?? 1) === 1 && (qsd[sD] ?? 1) === 1;
+    const calcPowDmg = (A, D, mv, pow, eff, crit, rnd, sA, sD) => {
+      const isPhys = mv.phys !== void 0 ? mv.phys : mv.cat === "phys";
+      const off = isPhys ? A.atk * (qa[sA] ?? 1) : A.spa * (qs[sA] ?? 1);
+      const dfn = isPhys ? D.def * (qd[sD] ?? 1) : D.spd * (qsd[sD] ?? 1);
+      const ct = mv.typeless ? 1 : (mv.stab !== void 0 ? mv.stab : A.types.includes(mv.type) ? 1.5 : 1) * W(mv.type);
+      const base = A.lvBase * pow * off / dfn / 50 + 2;
+      const wt = c.LEVEL_GAP ** (A.lvl - D.lvl);
+      return Math.max(1, Math.floor(base * ct * eff * wt * (crit ? c.CRIT_MULT : 1) * rnd));
+    };
+    const getCleanPair = (A, D) => {
+      const key = A.idx << 4 | D.idx;
+      let hit = pairCache.get(key);
+      if (hit) return hit;
+      let best = null;
+      let bestScore = 0;
+      const dDef = Math.max(1, D.def);
+      const dSpd = Math.max(1, D.spd);
+      const koRaw = [];
+      let maxMinDealt = 0;
+      for (let i = 0; i < A.dm.length; i++) {
+        const d = A.dm[i];
+        const eff = typeMult(rules, d.type, D.types, false);
+        if (eff === 0) continue;
+        const off = d.phys ? A.atk : A.spa;
+        const dfn = d.phys ? dDef : dSpd;
+        const sc = (A.lvBase * d.power * off / dfn / 50 + 2) * d.accFrac * d.stab * W(d.type) * eff;
+        if (sc > bestScore) {
+          bestScore = sc;
+          best = d;
+        }
+        const raw = calcPowDmg(A, D, d.pub, d.minPow, eff, false, 0.85, 0, 0);
+        const minDealt = A.ally ? raw : Math.max(1, Math.round(raw * plan.enemyDmgMult));
+        if (minDealt > maxMinDealt) maxMinDealt = minDealt;
+        koRaw.push({ minDealt, acc: d.acc, power: d.power, idx: i, pub: d.pub });
+      }
+      let bestMv;
+      if (best) {
+        bestMv = best.pub;
+      } else if (A.dm.length) {
+        const stMv = rules.moves.struggle;
+        bestMv = {
+          key: "struggle",
+          name: stMv.name,
+          type: stMv.type,
+          cat: stMv.cat,
+          phys: stMv.cat === "phys",
+          power: movePower(rules, "struggle"),
+          acc: moveAcc(rules, "struggle"),
+          stab: 1,
+          typeless: true
+        };
+      } else {
+        const fb = bestMoveAgainst(rules, A.o, D.types, ctx);
+        bestMv = { ...fb, phys: fb.cat === "phys", stab: A.types.includes(fb.type) ? 1.5 : 1 };
+      }
+      const koMoves = [];
+      if (koRaw.length > 0) {
+        koRaw.sort((x, y) => y.acc - x.acc || y.power - x.power || x.idx - y.idx);
+        let curMax = 0;
+        for (let i = 0; i < koRaw.length; i++) {
+          const item = koRaw[i];
+          if (item.minDealt > curMax) {
+            curMax = item.minDealt;
+            koMoves.push({ minDealt: item.minDealt, pub: item.pub });
+          }
+        }
+      }
+      hit = { bestMv, maxMinDealt, koMoves };
+      pairCache.set(key, hit);
+      return hit;
+    };
     const chooseDmgMove = (A, Ds, sA) => {
+      if (Ds.length === 1) {
+        const D0 = Ds[0];
+        if (isCleanStatPair(sA, D0.st)) {
+          return getCleanPair(A, D0.rec).bestMv;
+        }
+      }
       const cs0 = A.atk * (qa[sA] ?? 1);
       const cs1 = A.spa * (qs[sA] ?? 1);
       let best = null;
@@ -13094,17 +13205,18 @@
       const fb = bestMoveAgainst(rules, A.o, Ds[0].rec.types, ctx);
       return { ...fb, phys: fb.cat === "phys", stab: A.types.includes(fb.type) ? 1.5 : 1 };
     };
-    const calcPowDmg = (A, D, mv, pow, eff, crit, rnd, sA, sD) => {
-      const isPhys = mv.phys !== void 0 ? mv.phys : mv.cat === "phys";
-      const off = isPhys ? A.atk * (qa[sA] ?? 1) : A.spa * (qs[sA] ?? 1);
-      const dfn = isPhys ? D.def * (qd[sD] ?? 1) : D.spd * (qsd[sD] ?? 1);
-      const ct = mv.typeless ? 1 : (mv.stab !== void 0 ? mv.stab : A.types.includes(mv.type) ? 1.5 : 1) * W(mv.type);
-      const base = A.lvBase * pow * off / dfn / 50 + 2;
-      const wt = c.LEVEL_GAP ** (A.lvl - D.lvl);
-      return Math.max(1, Math.floor(base * ct * eff * wt * (crit ? c.CRIT_MULT : 1) * rnd));
-    };
     const findKo = (A, D) => {
       const targetHp = D.hp;
+      if (isCleanStatPair(A.st, D.st)) {
+        const cp = getCleanPair(A.rec, D.rec);
+        if (targetHp > cp.maxMinDealt) return null;
+        const list = cp.koMoves;
+        for (let i = 0; i < list.length; i++) {
+          const entry = list[i];
+          if (entry.minDealt >= targetHp) return entry.pub;
+        }
+        return null;
+      }
       let best = null;
       for (let i = 0; i < A.rec.dm.length; i++) {
         const d = A.rec.dm[i];
@@ -13173,9 +13285,16 @@
       if (M.rageMax >= 0) M.lockCd = c.BOSS_STATUS.LOCK_CD + 1;
     };
     const namedMove = (A, D, key) => {
+      const cp = getCleanPair(A, D);
+      const cachedMap = cp.namedMvs;
+      if (cachedMap) {
+        const hit = cachedMap.get(key);
+        if (hit) return hit;
+      }
+      let res;
       const mv = rules.moves[key];
       if (mv && typeMult(rules, mv.type, D.types, true) !== 0) {
-        return {
+        res = {
           key,
           name: mv.name,
           type: mv.type,
@@ -13185,14 +13304,20 @@
           acc: moveAcc(rules, key, A.o),
           stab: A.types.includes(mv.type) ? 1.5 : 1
         };
+      } else {
+        const main = getCleanPair(A, B.rec).bestMv;
+        const others = A.dm.filter((d) => d.key !== main.key && typeMult(rules, d.type, D.types, true) !== 0);
+        const offType = others.filter((d) => !A.types.includes(d.type));
+        const sorted = (offType.length ? offType : others).sort((x, y) => x.power - y.power);
+        res = sorted[0]?.pub ?? main;
       }
-      const main = chooseDmgMove(A, [B], 0);
-      const others = A.dm.filter((d) => d.key !== main.key && typeMult(rules, d.type, D.types, true) !== 0);
-      const offType = others.filter((d) => !A.types.includes(d.type));
-      const sorted = (offType.length ? offType : others).sort((x, y) => x.power - y.power);
-      return sorted[0]?.pub ?? main;
+      if (!cp.namedMvs) cp.namedMvs = /* @__PURE__ */ new Map();
+      cp.namedMvs.set(key, res);
+      return res;
     };
     const counterMove = (A, D) => {
+      const cp = getCleanPair(A, D);
+      if (cp.counterMv) return cp.counterMv;
       const seen = /* @__PURE__ */ new Set();
       const stabMoves = [];
       for (const d of A.dm) {
@@ -13202,8 +13327,9 @@
         }
       }
       stabMoves.sort((x, y) => x.power - y.power);
-      if (stabMoves.length) return stabMoves[stabMoves.length - 1 >> 1].pub;
-      return namedMove(A, D, "");
+      const res = stabMoves.length ? stabMoves[stabMoves.length - 1 >> 1].pub : namedMove(A, D, "");
+      cp.counterMv = res;
+      return res;
     };
     let ev = 2166136261;
     const doEv = !plan.spec.noEv || !!plan.spec.trace;
@@ -13809,6 +13935,9 @@
       return cand.winRate > base.winRate;
     }
     if (candPerfect && basePerfect) {
+      if (base.avgSurviveRatio >= SAFE_SURVIVE_MARGIN && cand.avgSurviveRatio < SAFE_SURVIVE_MARGIN) {
+        return false;
+      }
       if (base.avgSurviveRatio < SAFE_SURVIVE_MARGIN) {
         if (cand.avgSurviveRatio >= base.avgSurviveRatio + 0.02 && cand.avgTurns <= base.avgTurns + SAFETY_MAX_TURN_PENALTY) {
           return true;
@@ -14010,6 +14139,15 @@
       shinyTiers: opts.shinyTiers,
       shinyDexMode
     }).dexBonus;
+    const tierPlanCaches = /* @__PURE__ */ new Map();
+    const getTierPlanCache = (targetTier) => {
+      let c = tierPlanCaches.get(targetTier);
+      if (!c) {
+        c = { recByUid: /* @__PURE__ */ new Map(), scoreByUid: /* @__PURE__ */ new Map() };
+        tierPlanCaches.set(targetTier, c);
+      }
+      return c;
+    };
     const evalTeamAtTier = (team, targetTier, runs, runFrom = 0) => {
       const tCrn = buildBossCrnSeed(zoneId, targetTier);
       return evalBossTeam(
@@ -14022,6 +14160,7 @@
           save,
           shinyDexMode,
           _precomputedDexBonus: precomputedDexBonus,
+          _tierPlanCache: getTierPlanCache(targetTier),
           ...opts.shinyTiers ? { shinyTiers: opts.shinyTiers } : {},
           autoSwitch,
           ...opts.isNight !== void 0 ? { isNight: opts.isNight } : {},
@@ -14034,17 +14173,25 @@
         { seedKey: tCrn.seedKey, runFrom }
       );
     };
-    const rankForTier = (targetTier) => rankBossCandidates(rules, save, {
-      boss: zoneId,
-      tier: targetTier,
-      nowMs: opts.nowMs,
-      pool,
-      shinyDexMode,
-      ...opts.isNight !== void 0 ? { isNight: opts.isNight } : {},
-      ...opts.weather !== void 0 ? { weather: opts.weather } : {},
-      ...opts.weatherDamage !== void 0 ? { weatherDamage: opts.weatherDamage } : {},
-      limit: Math.max(teamSize * 10, 60)
-    });
+    const rankCacheByTier = /* @__PURE__ */ new Map();
+    const rankForTier = (targetTier) => {
+      let hit = rankCacheByTier.get(targetTier);
+      if (!hit) {
+        hit = rankBossCandidates(rules, save, {
+          boss: zoneId,
+          tier: targetTier,
+          nowMs: opts.nowMs,
+          pool,
+          shinyDexMode,
+          ...opts.isNight !== void 0 ? { isNight: opts.isNight } : {},
+          ...opts.weather !== void 0 ? { weather: opts.weather } : {},
+          ...opts.weatherDamage !== void 0 ? { weatherDamage: opts.weatherDamage } : {},
+          limit: Math.max(teamSize * 10, 60)
+        });
+        rankCacheByTier.set(targetTier, hit);
+      }
+      return hit;
+    };
     const buildSwapCandidates = (ranked) => {
       const out = [];
       const seen = /* @__PURE__ */ new Set();
@@ -14138,6 +14285,7 @@
           save,
           shinyDexMode,
           _precomputedDexBonus: precomputedDexBonus,
+          _tierPlanCache: getTierPlanCache(targetTier),
           ...opts.shinyTiers ? { shinyTiers: opts.shinyTiers } : {},
           autoSwitch,
           ...opts.isNight !== void 0 ? { isNight: opts.isNight } : {},
@@ -14220,6 +14368,7 @@
           save,
           shinyDexMode,
           _precomputedDexBonus: precomputedDexBonus,
+          _tierPlanCache: getTierPlanCache(targetTier),
           ...opts.shinyTiers ? { shinyTiers: opts.shinyTiers } : {},
           autoSwitch,
           ...opts.isNight !== void 0 ? { isNight: opts.isNight } : {},
@@ -14406,9 +14555,10 @@
         if (!swapCandsCache) swapCandsCache = buildSwapCandidates(ranked.candidates);
         return swapCandsCache;
       };
-      if (bestEv.wins < bestEv.runs) {
-        const swapCands = getSwapCands().slice(0, 30);
-        const maxPasses = 2;
+      {
+        const startedPerfectSafe = bestEv.wins === bestEv.runs && bestEv.avgSurviveRatio >= SAFE_SURVIVE_MARGIN;
+        const swapCands = getSwapCands().slice(0, startedPerfectSafe ? 20 : 30);
+        const maxPasses = startedPerfectSafe ? 1 : 2;
         for (let pass = 0; pass < maxPasses; pass += 1) {
           let passImproved = false;
           for (let slot = 0; slot < bestTeam.length; slot += 1) {
@@ -14471,12 +14621,9 @@
               bestEv = slotBestEv;
               improvedBySwap = true;
               passImproved = true;
-              if (bestEv.wins === bestEv.runs && bestEv.avgSurviveRatio >= SAFE_SURVIVE_MARGIN) {
-                break;
-              }
             }
           }
-          if (!passImproved || bestEv.wins === bestEv.runs) break;
+          if (!passImproved) break;
         }
       }
       if (verifyRuns > bestEv.runs) {
@@ -14531,12 +14678,9 @@
               bestEv = slotBestEv;
               improvedBySwap = true;
               passImproved = true;
-              if (bestEv.wins === verifyRuns && bestEv.avgSurviveRatio >= 0.18 && bestEv.avgTurns <= baseTurnsCap) {
-                break;
-              }
             }
           }
-          if (!passImproved || bestEv.wins === verifyRuns && bestEv.avgSurviveRatio >= SAFE_SURVIVE_MARGIN) {
+          if (!passImproved) {
             break;
           }
         }
@@ -14577,11 +14721,16 @@
           }
         }
       }
+      const curEv4CoarseCheck = evalTeamAtTier(curTeam, 4, coarseRuns, 0);
+      if (isPerfectWin(curEv4CoarseCheck)) {
+        anchorEvalByTier.set(4, curEv4Full);
+        return { team: solved5.team, eval: curEv5, improvedBySwap: solved5.improvedBySwap };
+      }
       const ranked5 = rankForTier(5);
       const swapCands = buildSwapCandidates(ranked5.candidates);
       let improved = false;
       let curEv5Coarse = evalTeamAtTier(curTeam, 5, coarseRuns, 0);
-      let curEv4Coarse = evalTeamAtTier(curTeam, 4, coarseRuns, 0);
+      let curEv4Coarse = curEv4CoarseCheck;
       const tryJointClimb = (startTeam, startEv5, startEv4, lockTier) => {
         let tCur = startTeam.slice();
         let e5 = startEv5;
@@ -14703,6 +14852,7 @@
             save,
             shinyDexMode,
             _precomputedDexBonus: precomputedDexBonus,
+            _tierPlanCache: getTierPlanCache(targetTier),
             ...opts.shinyTiers ? { shinyTiers: opts.shinyTiers } : {},
             autoSwitch,
             ...opts.isNight !== void 0 ? { isNight: opts.isNight } : {},
@@ -14787,6 +14937,7 @@
                 save,
                 shinyDexMode,
                 _precomputedDexBonus: precomputedDexBonus,
+                _tierPlanCache: getTierPlanCache(wt0),
                 ...opts.shinyTiers ? { shinyTiers: opts.shinyTiers } : {},
                 autoSwitch,
                 ...opts.isNight !== void 0 ? { isNight: opts.isNight } : {},
@@ -14809,6 +14960,65 @@
           }
           const allMap = verifyAllTiersPerfect(trial);
           if (allMap) return applyUpgradedAnchor(trial, allMap);
+        }
+      }
+      const anchorCrn = buildBossCrnSeed(zoneId, anchorTier);
+      for (let wi = 0; wi < weakTiers.length; wi += 1) {
+        const wt = weakTiers[wi];
+        const localW = tierLocalCache.get(wt);
+        if (!localW || !isPerfectWin(localW.eval) || sameTeamUidSet(localW.team, curSolved.team)) continue;
+        let localOnAnchor;
+        try {
+          localOnAnchor = evalTeamAtTier(localW.team, anchorTier, verifyRuns, 0);
+        } catch {
+          continue;
+        }
+        const anchorFails = [];
+        for (let r = 0; r < localOnAnchor.each.length; r += 1) {
+          if (!localOnAnchor.each[r].win) anchorFails.push(r);
+        }
+        if (anchorFails.length === 0 || anchorFails.length > 6) continue;
+        for (let slot = 0; slot < localW.team.length; slot += 1) {
+          const rest = localW.team.filter((_, idx) => idx !== slot);
+          for (let ci = 0; ci < swapCands.length; ci += 1) {
+            const cand = swapCands[ci];
+            if (localW.team.some((m) => m.uid === cand.uid)) continue;
+            if (!canAddBossMember(rules, rest, cand, maxLegends, maxLentCount)) continue;
+            const trial = localW.team.slice();
+            trial[slot] = cand;
+            let planA;
+            try {
+              planA = planBossBattle(rules, {
+                boss: zoneId,
+                tier: anchorTier,
+                team: trial,
+                nowMs: opts.nowMs,
+                save,
+                shinyDexMode,
+                _precomputedDexBonus: precomputedDexBonus,
+                _tierPlanCache: getTierPlanCache(anchorTier),
+                ...opts.shinyTiers ? { shinyTiers: opts.shinyTiers } : {},
+                autoSwitch,
+                ...opts.isNight !== void 0 ? { isNight: opts.isNight } : {},
+                ...opts.weather !== void 0 ? { weather: opts.weather } : {},
+                ...opts.weatherDamage !== void 0 ? { weatherDamage: opts.weatherDamage } : {},
+                noEv: true
+              });
+            } catch {
+              continue;
+            }
+            let passedAnchorFails = true;
+            for (let fi = 0; fi < anchorFails.length; fi += 1) {
+              const r = anchorFails[fi];
+              if (!runBossWithSeed(planA, runSeed(anchorCrn.seedN, anchorCrn.seedKey, r)).win) {
+                passedAnchorFails = false;
+                break;
+              }
+            }
+            if (!passedAnchorFails) continue;
+            const allMap = verifyAllTiersPerfect(trial);
+            if (allMap) return applyUpgradedAnchor(trial, allMap);
+          }
         }
       }
       return curSolved;
@@ -15500,30 +15710,33 @@
         }
       }
     }
+    const allowFriendLend = opts.allowFriendLend !== false;
     const rawOffers = [];
-    if (opts.friendOffers && opts.friendOffers.length > 0) {
-      rawOffers.push(...opts.friendOffers);
-    } else if (save?.fl?.copies && typeof save.fl.copies === "object") {
-      for (const [uid, copy] of Object.entries(save.fl.copies)) {
-        if (!copy || !copy.lent?.from) continue;
-        const fid = copy.lent.from;
-        const fpEntry = save.fl.fp?.[fid];
-        const pts = Array.isArray(fpEntry) ? Number(fpEntry[0] ?? 0) : 0;
-        const sbVal = copy.sb;
-        rawOffers.push({
-          friendUid: fid,
-          friendName: copy.lent.name || "",
-          u: copy.lent.u || uid.split(":")[2] || uid,
-          uid,
-          id: copy.id,
-          level: copy.level,
-          shiny: copy.shiny,
-          rank: copy.rank,
-          taste: copy.taste,
-          ban: copy.ban,
-          friendship: { points: pts },
-          ...typeof sbVal === "number" ? { sb: sbVal } : {}
-        });
+    if (allowFriendLend) {
+      if (opts.friendOffers !== void 0) {
+        rawOffers.push(...opts.friendOffers);
+      } else if (save?.fl?.copies && typeof save.fl.copies === "object") {
+        for (const [uid, copy] of Object.entries(save.fl.copies)) {
+          if (!copy || !copy.lent?.from) continue;
+          const fid = copy.lent.from;
+          const fpEntry = save.fl.fp?.[fid];
+          const pts = Array.isArray(fpEntry) ? Number(fpEntry[0] ?? 0) : 0;
+          const sbVal = copy.sb;
+          rawOffers.push({
+            friendUid: fid,
+            friendName: copy.lent.name || "",
+            u: copy.lent.u || uid.split(":")[2] || uid,
+            uid,
+            id: copy.id,
+            level: copy.level,
+            shiny: copy.shiny,
+            rank: copy.rank,
+            taste: copy.taste,
+            ban: copy.ban,
+            friendship: { points: pts },
+            ...typeof sbVal === "number" ? { sb: sbVal } : {}
+          });
+        }
       }
     }
     const maxLv = rules.config.MAX_LEVEL || 100;
@@ -15758,7 +15971,6 @@
   // src/core/candy.ts
   var CANDY_CRN_COARSE_SEEDS = 16;
   var CANDY_CRN_FINE_SEEDS = 36;
-  var CANDY_HYSTERESIS_MIN_GAIN = 0.9;
   var MILESTONE_DEX = [151, 251, 386, 493];
   function fnv322(str) {
     let h = 2166136261;
@@ -15836,12 +16048,6 @@
       safeRewardFloor,
       dropRiskPct
     };
-  }
-  function shouldSwitchCandyTeam(currentExpectedRewardFloor, candidateExpectedRewardFloor, minGain = CANDY_HYSTERESIS_MIN_GAIN) {
-    if (!Number.isFinite(currentExpectedRewardFloor)) return true;
-    if (!Number.isFinite(candidateExpectedRewardFloor)) return false;
-    const thr = Number.isFinite(minGain) && minGain >= 0 ? minGain : CANDY_HYSTERESIS_MIN_GAIN;
-    return candidateExpectedRewardFloor - currentExpectedRewardFloor >= thr - 1e-9;
   }
   function groupOfReg(save, regKey) {
     if (!save?.link) return "all";
@@ -15989,10 +16195,24 @@
     const memoKeyBase = `${floorKey}|${autoSwitch ? 1 : 0}|${towerKey}`;
     let seedMemo = rc.memos.get(memoKeyBase);
     if (!seedMemo) {
-      if (rc.memos.size >= 8) rc.memos.clear();
+      if (rc.memos.size >= 24) {
+        const firstKey = rc.memos.keys().next().value;
+        if (firstKey !== void 0) rc.memos.delete(firstKey);
+      }
       seedMemo = /* @__PURE__ */ new Map();
       rc.memos.set(memoKeyBase, seedMemo);
     }
+    const monSigPartCache = /* @__PURE__ */ new Map();
+    const getMonSigPart = (m) => {
+      const uid = m.uid;
+      if (uid) {
+        const hit = monSigPartCache.get(uid);
+        if (hit !== void 0) return hit;
+      }
+      const part = `${m.id}:${m.level > 100 ? 100 : m.level}:${m.rank || 0}:${m.shiny ? 1 : 0}:${m.sb ?? ""}:${m.taste ? JSON.stringify(m.taste) : ""}:${m.ban?.length ? m.ban.join(".") : ""}:${m.lent ? 1 : 0}:${m.statMult ?? 1}`;
+      if (uid) monSigPartCache.set(uid, part);
+      return part;
+    };
     const pickedCache = /* @__PURE__ */ new Map();
     const nextNode = (fl, R) => {
       if (fl % cr.STEP === 0) return candyFloorNode;
@@ -16008,45 +16228,50 @@
       }
       return entry.node;
     };
-    const runOnce = (teamUids, seed, cap = 999) => {
+    const resolveTeam = (teamUids) => {
       const tk = teamUids.length === 1 ? teamUids[0] : teamUids.join(",");
       let resolved = pickedCache.get(tk);
       if (!resolved) {
-        const picked2 = [];
+        const picked = [];
         const seenBeing = /* @__PURE__ */ new Set();
-        for (let i = 0; i < teamUids.length && picked2.length < cr.TEAM; i++) {
+        for (let i = 0; i < teamUids.length && picked.length < cr.TEAM; i++) {
           const m = eligibleByUid.get(teamUids[i]);
           if (!m) continue;
           const b = beingOf(rules, m);
-          if (!b || !seenBeing.has(b) && !picked2.some((o) => teamApart(rules, m.id, o.id))) {
+          if (!b || !seenBeing.has(b) && !picked.some((o) => teamApart(rules, m.id, o.id))) {
             if (b) seenBeing.add(b);
-            picked2.push(m);
+            picked.push(m);
           }
         }
-        const sigs = picked2.map(
-          (m) => `${m.id}:${m.level > 100 ? 100 : m.level}:${m.rank || 0}:${m.shiny ? 1 : 0}:${m.sb ?? ""}:${m.taste ? JSON.stringify(m.taste) : ""}:${m.ban?.length ? m.ban.join(".") : ""}:${m.lent ? 1 : 0}:${m.statMult ?? 1}`
-        );
+        const sigs = picked.map(getMonSigPart);
         if (autoSwitch) sigs.sort();
-        resolved = { mons: picked2, sig: sigs.join("|") };
-        if (pickedCache.size < 512) pickedCache.set(tk, resolved);
+        resolved = { mons: picked, sig: sigs.join("|") };
+        if (pickedCache.size < 1024) pickedCache.set(tk, resolved);
+      }
+      return resolved;
+    };
+    const runResolvedSeed = (resolved, bySeed, seed, cap) => {
+      const prev = bySeed?.get(seed);
+      if (prev && (!prev.capped || prev.floor >= cap)) {
+        return { floor: prev.floor < cap ? prev.floor : cap, bySeed };
       }
       const picked = resolved.mons;
-      if (!picked.length) return -1;
-      const mk = `${resolved.sig}#${seed}`;
-      const prev = seedMemo.get(mk);
-      if (prev && (!prev.capped || prev.floor >= cap)) return prev.floor < cap ? prev.floor : cap;
-      const clones = picked.map((m) => ({
-        uid: `c:${m.uid ?? m.id}`,
-        src: m.uid,
-        id: m.id,
-        level: m.level > 100 ? 100 : m.level,
-        xp: 0,
-        shiny: !!m.shiny,
-        ...typeof m.sb === "number" ? { sb: m.sb } : {},
-        ...m.rank ? { rank: m.rank } : {},
-        ...m.taste ? { taste: m.taste } : {},
-        ...m.ban?.length ? { ban: m.ban } : {}
-      }));
+      const clones = new Array(picked.length);
+      for (let i = 0; i < picked.length; i++) {
+        const m = picked[i];
+        clones[i] = {
+          uid: `c:${m.uid ?? m.id}`,
+          src: m.uid,
+          id: m.id,
+          level: m.level > 100 ? 100 : m.level,
+          xp: 0,
+          shiny: !!m.shiny,
+          ...typeof m.sb === "number" ? { sb: m.sb } : {},
+          ...m.rank ? { rank: m.rank } : {},
+          ...m.taste ? { taste: m.taste } : {},
+          ...m.ban?.length ? { ban: m.ban } : {}
+        };
+      }
       const fl = runTowerLikeSession({
         mode: "candy",
         rules,
@@ -16062,13 +16287,51 @@
         nextNode
       });
       const capped = fl >= cap;
+      let mapRef = bySeed;
       if (!prev || !capped || fl > prev.floor) {
-        if (seedMemo.size >= 4096) seedMemo.clear();
-        seedMemo.set(mk, { floor: fl, capped });
+        if (!mapRef) {
+          if (seedMemo.size >= 4096) {
+            let drop = 1024;
+            for (const k of seedMemo.keys()) {
+              seedMemo.delete(k);
+              if (--drop <= 0) break;
+            }
+          }
+          mapRef = /* @__PURE__ */ new Map();
+          seedMemo.set(resolved.sig, mapRef);
+        }
+        mapRef.set(seed, { floor: fl, capped });
       }
-      return fl;
+      return { floor: fl, bySeed: mapRef };
     };
-    return { day, type, autoSwitch, isNight, levelOf, rankOf: rankOf2, statMultOf, runOnce };
+    const runOnce = (teamUids, seed, cap = 999) => {
+      const resolved = resolveTeam(teamUids);
+      if (!resolved.mons.length) return -1;
+      const bySeed = seedMemo.get(resolved.sig);
+      return runResolvedSeed(resolved, bySeed, seed, cap).floor;
+    };
+    const runBatch = (teamUids, seeds, count, cap = 999) => {
+      const floors = new Array(count);
+      const resolved = resolveTeam(teamUids);
+      if (!resolved.mons.length) {
+        floors.fill(-1);
+        return floors;
+      }
+      let bySeed = seedMemo.get(resolved.sig);
+      for (let r = 0; r < count; r++) {
+        const sd = seeds[r] ?? 12345 + r * 7919 >>> 0;
+        const hit = bySeed?.get(sd);
+        if (hit && (!hit.capped || hit.floor >= cap)) {
+          floors[r] = hit.floor < cap ? hit.floor : cap;
+        } else {
+          const res = runResolvedSeed(resolved, bySeed, sd, cap);
+          bySeed = res.bySeed;
+          floors[r] = res.floor;
+        }
+      }
+      return floors;
+    };
+    return { day, type, autoSwitch, isNight, levelOf, rankOf: rankOf2, statMultOf, runOnce, runBatch };
   }
   function isBetterSoloEval(cand, best) {
     if (!best) return true;
@@ -16133,7 +16396,7 @@
     const topK = opts.topK ?? 12;
     const passes = opts.passes ?? 1;
     const soloRuns = opts.soloRuns !== void 0 ? Math.max(1, Math.floor(opts.soloRuns)) : 5;
-    const minGain = opts.hysteresisMinGain ?? CANDY_HYSTERESIS_MIN_GAIN;
+    const minGain = 0;
     const fineSeedList = buildCandyCrnSeeds(session.day, session.type, fineRuns);
     const ugBayEndMs = /* @__PURE__ */ new Map();
     const ugUidInfo = /* @__PURE__ */ new Map();
@@ -16152,13 +16415,19 @@
     const evalCache = /* @__PURE__ */ new Map();
     const canonicalTeamKey = (uids) => autoSwitch ? uids.slice().sort().join(",") : uids.join(",");
     const evalUids = (uids, nRuns, cap = 999) => {
-      const k = `${uids.join(",")}|${nRuns}|${cap}`;
+      const ck = canonicalTeamKey(uids);
+      const k = `${ck}|${nRuns}|${cap}`;
       const hit = evalCache.get(k);
-      if (hit) return hit;
-      const floors = new Array(nRuns);
-      for (let r = 0; r < nRuns; r++) {
-        floors[r] = session.runOnce(uids, fineSeedList[r] ?? 12345 + r * 7919 >>> 0, cap);
+      if (hit) {
+        return hit.team.length === uids.length && hit.team.every((u, i) => u === uids[i]) ? hit : { ...hit, team: uids.slice() };
       }
+      const floors = session.runBatch ? session.runBatch(uids, fineSeedList, nRuns, cap) : (() => {
+        const out = new Array(nRuns);
+        for (let r = 0; r < nRuns; r++) {
+          out[r] = session.runOnce(uids, fineSeedList[r] ?? 12345 + r * 7919 >>> 0, cap);
+        }
+        return out;
+      })();
       const res = { team: uids.slice(), floors, ...summarizeCandyFloors(floors) };
       evalCache.set(k, res);
       return res;
@@ -16326,8 +16595,71 @@
           extraMatchupMegas.push(uid);
         }
       }
-      const solo = preFiltered.map((m) => evalUids([m.uid], soloRuns, 65)).sort((a, b) => isBetterSoloEval(a, b) ? -1 : isBetterSoloEval(b, a) ? 1 : 0);
+      if (opts.abortIfNoUidInPreFilter && !preFiltered.some((m) => Boolean(m.uid && opts.abortIfNoUidInPreFilter.has(m.uid)))) {
+        return null;
+      }
+      if (includeUg && readyBaselineTeam && readyBaselineTeam.length > 0) {
+        const preHasUg = preFiltered.some((m) => whereMap.get(m.uid)?.where === "under");
+        const seedHasUg = seedTeams.some(
+          (st) => st.length > 0 && isLegal(st) && st.some((u) => whereMap.get(u)?.where === "under")
+        );
+        if (!preHasUg && !seedHasUg) return null;
+      }
       const megaPoolCap = Math.max(2, Math.min(3, Math.floor(topK / 3)));
+      const solo = [];
+      const soloWarmN = soloRuns >= 5 ? Math.min(preFiltered.length, topK + 4) : preFiltered.length;
+      for (let i = 0; i < soloWarmN; i++) {
+        solo.push(evalUids([preFiltered[i].uid], soloRuns, 65));
+      }
+      if (soloWarmN < preFiltered.length) {
+        const computeSoloCutoffs = () => {
+          const sortedSoFar = solo.slice().sort((a, b) => isBetterSoloEval(a, b) ? -1 : isBetterSoloEval(b, a) ? 1 : 0);
+          const seenSingle = /* @__PURE__ */ new Set();
+          const nonMegaMeds = [];
+          const megaMeds = [];
+          for (let i = 0; i < sortedSoFar.length; i++) {
+            const u = sortedSoFar[i].team[0];
+            const m = allByUid.get(u);
+            if (!m) continue;
+            if (isMegaId(rules, m.id)) {
+              megaMeds.push(sortedSoFar[i].medianFloor);
+            } else {
+              const sBase = singleOf(rules, m.id);
+              if (sBase !== null && seenSingle.has(sBase)) continue;
+              if (sBase !== null) seenSingle.add(sBase);
+              nonMegaMeds.push(sortedSoFar[i].medianFloor);
+            }
+          }
+          return {
+            nonMegaCut: nonMegaMeds.length >= topK ? nonMegaMeds[topK - 1] : -1,
+            megaCut: megaMeds.length >= megaPoolCap && nonMegaMeds.length >= topK - megaPoolCap ? megaMeds[megaPoolCap - 1] : -1
+          };
+        };
+        let { nonMegaCut, megaCut } = computeSoloCutoffs();
+        const needForMedian = (soloRuns >> 1) + 1;
+        for (let i = soloWarmN; i < preFiltered.length; i++) {
+          const m = preFiltered[i];
+          const u = m.uid;
+          const isMega = isMegaId(rules, m.id);
+          const cut = isMega ? megaCut : nonMegaCut;
+          if (cut > 0) {
+            const fls = session.runBatch ? session.runBatch([u], fineSeedList, needForMedian, 65) : fineSeedList.slice(0, needForMedian).map((sd) => session.runOnce([u], sd, 65));
+            let maxFl = -1;
+            for (let k = 0; k < fls.length; k++) if (fls[k] > maxFl) maxFl = fls[k];
+            if (maxFl < cut) {
+              continue;
+            }
+          }
+          const fullSolo = evalUids([u], soloRuns, 65);
+          solo.push(fullSolo);
+          if (fullSolo.medianFloor > cut) {
+            const nextCuts = computeSoloCutoffs();
+            nonMegaCut = nextCuts.nonMegaCut;
+            megaCut = nextCuts.megaCut;
+          }
+        }
+      }
+      solo.sort((a, b) => isBetterSoloEval(a, b) ? -1 : isBetterSoloEval(b, a) ? 1 : 0);
       const pool = [];
       const poolMegas = [];
       const seenPoolSingle = /* @__PURE__ */ new Set();
@@ -16353,7 +16685,17 @@
       for (const u of extraMatchupMegas) {
         if (!poolMegas.includes(u)) poolMegas.push(u);
       }
+      if (opts.abortIfNoUidInPreFilter && !pool.some((u) => opts.abortIfNoUidInPreFilter.has(u)) && !poolMegas.some((u) => opts.abortIfNoUidInPreFilter.has(u))) {
+        return null;
+      }
       const ugInPool = includeUg ? pool.filter((u) => whereMap.get(u)?.where === "under") : [];
+      if (includeUg && readyBaselineTeam && readyBaselineTeam.length > 0 && ugInPool.length === 0) {
+        const megaHasUg = poolMegas.some((u) => whereMap.get(u)?.where === "under");
+        const seedHasUg = seedTeams.some(
+          (st) => st.length > 0 && isLegal(st) && st.some((u) => whereMap.get(u)?.where === "under")
+        );
+        if (!megaHasUg && !seedHasUg) return null;
+      }
       const greedyS1Runs = Math.min(coarseRuns, 3);
       const swapS1Runs = Math.min(coarseRuns, 3);
       const stage2Runs = Math.min(coarseRuns, 6);
@@ -16634,7 +16976,7 @@
           keptCurrent: true,
           reason: "当前阵容已是本次评估最优，无需换队"
         };
-      } else if (!shouldSwitchCandyTeam(curEval.expectedRewardFloor, targetTrack.fin.expectedRewardFloor, minGain)) {
+      } else if (!isBetterCandyEval(targetTrack.fin, curEval)) {
         chosenFin = curEval;
         chosenMembers = rawCurrentTeam.map((u) => {
           const m = targetTrack.byUid.get(u);
@@ -16658,7 +17000,7 @@
           candidateExpectedRewardFloor: targetTrack.fin.expectedRewardFloor,
           delta,
           keptCurrent: true,
-          reason: `新阵容期望奖励层仅提升 ${delta} 层，未达 ${minGain} 层换队门槛，保持当前阵容防抖动`
+          reason: "当前阵容实测收益不劣于搜索结果，保持当前阵容"
         };
       } else {
         hysteresis = {
@@ -16669,7 +17011,7 @@
           candidateExpectedRewardFloor: targetTrack.fin.expectedRewardFloor,
           delta,
           keptCurrent: false,
-          reason: `新阵容期望奖励层提升 ${delta} 层（达到 ${minGain} 层门槛），建议换队`
+          reason: delta > 0 ? `新阵容期望奖励层提升 ${delta} 层，建议换队` : "新阵容实测分位与均层更优，建议换队"
         };
       }
     }
@@ -16870,202 +17212,249 @@
       hp: Math.round(rawHp * cf.HP_K * (st.hp ?? 1))
     };
   }
-  function blocItems(rules, day, taste, stepIdx) {
-    const cf = rules.config.BLOC_BOSS;
-    const steps = taste === cf.MULTI.TASTE ? cf.MULTI.STEPS : cf.STEPS;
-    const out = {};
-    const add = (k, n) => {
-      out[k] = (out[k] ?? 0) + n;
-    };
-    for (let s = 1; s <= stepIdx; s++) {
-      const we = steps[s];
-      if (!we) continue;
-      if (we.g) {
-        if (taste !== cf.MULTI.TASTE) {
-          add(rules.tastesItem[taste] ?? `taste-${taste}`, we.g);
-        } else {
-          const prev = steps.slice(1, s).reduce((a, x) => a + (x.g ?? 0), 0);
-          const start = fnv323(`blocall|${day}`) % 5;
-          for (let i = 0; i < we.g; i++) {
-            const tk = TASTE5[(start + prev + i) % 5];
-            add(rules.tastesItem[tk] ?? `taste-${tk}`, 1);
-          }
-        }
-      }
-      if (we.rb) add("mystery-candy", we.rb);
-    }
-    return out;
-  }
   var blocDmgBase = (lv, pow, off, dfn) => Math.floor(Math.floor(Math.floor(2 * lv / 5 + 2) * pow * off / Math.max(1, dfn)) / 50) + 2;
-  function simulateBlocBoss(rules, team, daySpec, seedInput, save, opts = {}) {
+  function compileBlocEnv(rules, daySpec) {
     const cf = rules.config.BLOC_BOSS;
-    const autoSwitch = opts.autoSwitch ?? save?.autoSwitch !== false;
-    const owned = /* @__PURE__ */ new Set();
-    for (const m of save?.mons ?? []) if (m?.uid) owned.add(m.uid);
-    for (const x of save?.pension?.mons ?? []) {
-      const pm = x && "mon" in x && x.mon ? x.mon : x;
-      if (pm?.uid) owned.add(pm.uid);
-    }
-    for (const m of team) if (m.uid) owned.add(m.uid);
-    const ctx = {
-      capLevel: null,
-      fightTier: 0,
-      hpBoost: rules.config.HP_BOOST,
-      mine: owned,
-      dexBonus: buildDexBonusMap(save, rules),
-      mons: save?.mons ?? team
-    };
-    let rawSeed = seedInput;
-    if (rawSeed === void 0) {
-      const rt = save?.bloc?.played === daySpec.day ? save.bloc.runs ?? 1 : 0;
-      rawSeed = fnv323(`${daySpec.day}|${team.map((m) => m.uid ?? "").join()}${rt ? `|${rt + 1}` : ""}`);
-    }
-    let seed = rawSeed % 2147483647 || 1;
-    const nextRand = () => (seed = seed * 16807 % 2147483647) / 2147483647;
     const steps = daySpec.taste === cf.MULTI.TASTE ? cf.MULTI.STEPS : cf.STEPS;
     const top = steps.length - 1;
-    let stepIdx = 0;
-    let boss = blocBossAt(rules, daySpec.boss, 0, daySpec.taste);
-    let bossHp = boss.hp;
-    let totalDmg = 0;
-    const units = team.map((m, i) => {
-      const st = statsOf(rules, m, void 0, ctx);
-      const mv = bestMoveAgainst(rules, m, boss.types, ctx);
-      const isSpec = mv.cat === "spec";
-      const mx = maxHp(rules, m, ctx);
-      const dex = rules.dex[m.id];
+    const bossDex = rules.dex[daySpec.boss];
+    const bossTypes = bossDex.types;
+    const bossSteps = new Array(steps.length);
+    const gotPrefix = new Int32Array(steps.length);
+    const rbPrefix = new Int32Array(steps.length);
+    let accGot = 0;
+    let accRb = 0;
+    for (let s = 0; s < steps.length; s++) {
+      const b = blocBossAt(rules, daySpec.boss, s, daySpec.taste);
+      bossSteps[s] = { level: b.level, stats: b.stats, hp: b.hp };
+      if (s >= 1) {
+        accGot += steps[s]?.g ?? 0;
+        accRb += steps[s]?.rb ?? 0;
+      }
+      gotPrefix[s] = accGot;
+      rbPrefix[s] = accRb;
+    }
+    const bossGap = cf.BOSS_S / (daySpec.taste === "spe" ? 1 + cf.LIKE : 1);
+    const rawMoves = cf.MOVES[daySpec.boss] ?? [];
+    const bossMoves = rawMoves.map((mvKey) => {
+      const mv = rules.moves[mvKey];
+      const isSpread = cf.SPREAD.includes(mvKey);
       return {
-        m,
-        st,
-        mv,
-        isSpec,
-        off: isSpec ? st.spa : st.atk,
-        lv: Math.min(100, m.level),
-        stab: dex.types.includes(mv.type) ? 1.5 : 1,
-        eff: Math.max(0.25, typeMult(rules, mv.type, boss.types, true)),
-        hp: mx,
-        max: mx,
-        types: dex.types,
-        ko: null,
-        hitAt: 0.3 + i * cf.HIT_S / team.length,
-        spAt: cf.SPECIAL_S * (0.35 + 0.65 * i / team.length)
+        key: mvKey,
+        type: mv.type,
+        pow: movePower(rules, mvKey),
+        isSpread,
+        isSpec: mv.cat === "spec",
+        stab: bossTypes.includes(mv.type) ? 1.5 : 1,
+        spreadMult: isSpread ? cf.SPREAD_X : 1
       };
     });
-    const bossGap = cf.BOSS_S / (daySpec.taste === "spe" ? 1 + cf.LIKE : 1);
-    const bossMoves = cf.MOVES[daySpec.boss] ?? [];
-    let mvCursor = Math.floor(nextRand() * bossMoves.length);
+    const nMoves = bossMoves.length;
+    const bossMoveOffByStepMove = new Float64Array(steps.length * nMoves);
+    for (let s = 0; s < steps.length; s++) {
+      const bs = bossSteps[s];
+      for (let mi = 0; mi < nMoves; mi++) {
+        bossMoveOffByStepMove[s * nMoves + mi] = bossMoves[mi].isSpec ? bs.stats.spa : bs.stats.atk;
+      }
+    }
+    return {
+      rules,
+      daySpec,
+      bossTypes,
+      steps,
+      top,
+      bossSteps,
+      gotPrefix,
+      rbPrefix,
+      bossGap,
+      bossMoves,
+      bossMoveOffByStepMove,
+      hitS: cf.HIT_S,
+      specialS: cf.SPECIAL_S,
+      specialX: cf.SPECIAL_X,
+      teamK: cf.TEAM_K,
+      bossK: cf.BOSS_K,
+      riposteS: cf.RIPOSTE_S,
+      scratchHp: new Int32Array(32),
+      scratchAlive: new Uint8Array(32),
+      scratchHitAt: new Float64Array(32),
+      scratchSpAt: new Float64Array(32)
+    };
+  }
+  function compileBlocUnit(bEnv, m, ctx) {
+    const { rules, bossTypes, bossSteps, bossMoves, bossMoveOffByStepMove } = bEnv;
+    const st = statsOf(rules, m, void 0, ctx);
+    const mv = bestMoveAgainst(rules, m, bossTypes, ctx);
+    const isSpec = mv.cat === "spec";
+    const mx = maxHp(rules, m, ctx);
+    const dex = rules.dex[m.id];
+    const off = isSpec ? st.spa : st.atk;
+    const lv = Math.min(100, m.level);
+    const stab = dex.types.includes(mv.type) ? 1.5 : 1;
+    const eff = Math.max(0.25, typeMult(rules, mv.type, bossTypes, true));
+    const nSteps = bossSteps.length;
+    const dmgFactorByStep = new Float64Array(nSteps);
+    for (let s = 0; s < nSteps; s++) {
+      const dfn = isSpec ? bossSteps[s].stats.spd : bossSteps[s].stats.def;
+      dmgFactorByStep[s] = blocDmgBase(lv, mv.power, off, dfn) * stab * eff;
+    }
+    const nMoves = bossMoves.length;
+    const bossHitByStepMove = new Float64Array(nSteps * nMoves);
+    for (let mi = 0; mi < nMoves; mi++) {
+      const bm = bossMoves[mi];
+      const tEff = typeMult(rules, bm.type, dex.types, true);
+      const dfn = bm.isSpec ? st.spd : st.def;
+      for (let s = 0; s < nSteps; s++) {
+        const idx = s * nMoves + mi;
+        const bOff = bossMoveOffByStepMove[idx];
+        bossHitByStepMove[idx] = blocDmgBase(bossSteps[s].level, bm.pow, bOff, dfn) * bm.stab * tEff;
+      }
+    }
+    return {
+      mvKey: mv.key,
+      maxHp: mx,
+      dmgFactorByStep,
+      bossHitByStepMove
+    };
+  }
+  function runBlocCompiledOnce(bEnv, units, rawSeed) {
+    const n = units.length;
+    let seed = rawSeed % 2147483647 || 1;
+    const nextRand = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+    const { bossSteps, top, bossGap, bossMoves, hitS, specialS, specialX, teamK, bossK, riposteS, gotPrefix, rbPrefix } = bEnv;
+    const nMoves = bossMoves.length;
+    let stepIdx = 0;
+    let bossHp = bossSteps[0].hp;
+    let totalDmg = 0;
+    const hp = n <= 32 ? bEnv.scratchHp : new Int32Array(n);
+    const aliveFlag = n <= 32 ? bEnv.scratchAlive : new Uint8Array(n);
+    const hitAt = n <= 32 ? bEnv.scratchHitAt : new Float64Array(n);
+    const spAt = n <= 32 ? bEnv.scratchSpAt : new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      hp[i] = units[i].maxHp;
+      aliveFlag[i] = 1;
+      hitAt[i] = 0.3 + i * hitS / n;
+      spAt[i] = specialS * (0.35 + 0.65 * i / n);
+    }
+    let aliveCount = n;
+    let diedMask = 0;
+    let mvCursor = Math.floor(nextRand() * nMoves);
     let bossAtTime = bossGap;
     let lastTime = 0;
     for (let iter = 0; iter < 2e4; iter++) {
-      const alive = units.filter((u) => u.ko === null);
-      if (!alive.length) break;
+      if (aliveCount === 0) break;
       let nextT = bossAtTime;
       let pickIdx = -1;
-      let kind = "boss";
-      for (let i = 0; i < units.length; i++) {
-        const u = units[i];
-        if (u.ko !== null) continue;
-        if (u.spAt < nextT) {
-          nextT = u.spAt;
+      let kind = 0;
+      for (let i = 0; i < n; i++) {
+        if (!aliveFlag[i]) continue;
+        const st = spAt[i];
+        if (st < nextT) {
+          nextT = st;
           pickIdx = i;
-          kind = "sp";
+          kind = 2;
         }
-        if (u.hitAt < nextT) {
-          nextT = u.hitAt;
+        const ht = hitAt[i];
+        if (ht < nextT) {
+          nextT = ht;
           pickIdx = i;
-          kind = "hit";
+          kind = 1;
         }
       }
-      if (nextT >= cf.RIPOSTE_S) break;
+      if (nextT >= riposteS) break;
       lastTime = nextT;
-      if (kind === "hit" || kind === "sp") {
+      if (kind !== 0) {
         const u = units[pickIdx];
-        const dfn = u.isSpec ? boss.stats.spd : boss.stats.def;
         const crit = nextRand() < 1 / 16;
         const rnd = 0.85 + 0.15 * nextRand();
-        const mult = kind === "sp" ? cf.SPECIAL_X : 1;
-        const dmg = Math.round(blocDmgBase(u.lv, u.mv.power, u.off, dfn) * u.stab * u.eff * rnd * (crit ? 1.5 : 1) * mult * cf.TEAM_K);
+        const mult = kind === 2 ? specialX : 1;
+        const dmg = Math.round(u.dmgFactorByStep[stepIdx] * rnd * (crit ? 1.5 : 1) * mult * teamK);
         totalDmg += dmg;
         let rem = dmg;
         while (rem >= bossHp && stepIdx < top) {
           rem -= bossHp;
           stepIdx++;
-          boss = blocBossAt(rules, daySpec.boss, stepIdx, daySpec.taste);
-          bossHp = boss.hp;
+          bossHp = bossSteps[stepIdx].hp;
         }
-        bossHp = Math.max(0, bossHp - rem);
-        if (kind === "sp") {
-          u.spAt = nextT + cf.SPECIAL_S;
-          u.hitAt = Math.max(u.hitAt, nextT + 1);
+        bossHp = bossHp > rem ? bossHp - rem : 0;
+        if (kind === 2) {
+          spAt[pickIdx] = nextT + specialS;
+          if (hitAt[pickIdx] < nextT + 1) hitAt[pickIdx] = nextT + 1;
         } else {
-          u.hitAt = nextT + cf.HIT_S * (0.92 + 0.16 * nextRand());
+          hitAt[pickIdx] = nextT + hitS * (0.92 + 0.16 * nextRand());
         }
       } else {
-        const mvKey = bossMoves[mvCursor++ % bossMoves.length];
-        const mv = rules.moves[mvKey];
-        const pow = movePower(rules, mvKey);
-        const isSpread = cf.SPREAD.includes(mvKey);
-        const isSpec = mv.cat === "spec";
-        const off = isSpec ? boss.stats.spa : boss.stats.atk;
-        const stab = rules.dex[daySpec.boss].types.includes(mv.type) ? 1.5 : 1;
-        const targets = isSpread ? alive : [alive[Math.floor(nextRand() * alive.length)]];
-        for (const t of targets) {
-          const dfn = isSpec ? t.st.spd : t.st.def;
+        const mi = mvCursor++ % nMoves;
+        const bm = bossMoves[mi];
+        const smIdx = stepIdx * nMoves + mi;
+        const tailMult = bm.spreadMult;
+        if (bm.isSpread) {
+          for (let i = 0; i < n; i++) {
+            if (!aliveFlag[i]) continue;
+            const dmg = Math.round(
+              units[i].bossHitByStepMove[smIdx] * (0.85 + 0.15 * nextRand()) * tailMult * bossK
+            );
+            const nh = hp[i] - dmg;
+            if (nh <= 0) {
+              hp[i] = 0;
+              aliveFlag[i] = 0;
+              aliveCount--;
+              diedMask |= 1 << i;
+            } else {
+              hp[i] = nh;
+            }
+          }
+        } else {
+          let pickAlive = Math.floor(nextRand() * aliveCount);
+          let ti = 0;
+          for (let i = 0; i < n; i++) {
+            if (!aliveFlag[i]) continue;
+            if (pickAlive === 0) {
+              ti = i;
+              break;
+            }
+            pickAlive--;
+          }
           const dmg = Math.round(
-            blocDmgBase(boss.level, pow, off, dfn) * stab * typeMult(rules, mv.type, t.types, true) * (0.85 + 0.15 * nextRand()) * (isSpread ? cf.SPREAD_X : 1) * cf.BOSS_K
+            units[ti].bossHitByStepMove[smIdx] * (0.85 + 0.15 * nextRand()) * tailMult * bossK
           );
-          t.hp = Math.max(0, t.hp - dmg);
-          if (t.hp === 0) t.ko = nextT;
+          const nh = hp[ti] - dmg;
+          if (nh <= 0) {
+            hp[ti] = 0;
+            aliveFlag[ti] = 0;
+            aliveCount--;
+            diedMask |= 1 << ti;
+          } else {
+            hp[ti] = nh;
+          }
         }
         bossAtTime = nextT + bossGap;
       }
     }
-    const allKo = units.every((u) => u.ko !== null);
-    const doneSteps = steps.slice(1, stepIdx + 1);
-    const got = doneSteps.reduce((a, x) => a + (x.g ?? 0), 0);
-    const rb = doneSteps.reduce((a, x) => a + (x.rb ?? 0), 0);
+    const allKo = aliveCount === 0;
     return {
-      boss: daySpec.boss,
-      taste: daySpec.taste,
       step: stepIdx,
-      pct: bossHp / boss.hp,
+      pct: bossHp / bossSteps[stepIdx].hp,
       dmg: totalDmg,
-      got,
-      rb,
-      items: blocItems(rules, daySpec.day, daySpec.taste, stepIdx),
-      dur: allKo ? lastTime : cf.RIPOSTE_S,
+      got: gotPrefix[stepIdx],
+      rb: rbPrefix[stepIdx],
+      dur: allKo ? lastTime : riposteS,
       allKo,
-      moves: units.map((u) => u.mv.key),
-      hpMax: units.map((u) => u.max),
-      autoSwitch
+      diedMask
     };
   }
-  var BLOC_EVAL_SEEDS = 9;
-  function buildBlocEvalSeeds(daySpec, count) {
-    const n = Math.max(1, Math.floor(count));
-    const seeds = [];
-    for (let i = 0; i < n; i++) {
-      seeds.push(fnv323(`bloc-eval|v0.6.332|${daySpec.day}|${daySpec.boss}|${daySpec.taste}|${i}`));
-    }
-    return seeds;
-  }
-  function evaluateBlocTeamMultiSeed(rules, team, daySpec, seeds, save, autoSwitch) {
-    const cf = rules.config.BLOC_BOSS;
-    const steps = daySpec.taste === cf.MULTI.TASTE ? cf.MULTI.STEPS : cf.STEPS;
-    const top = steps.length - 1;
-    const runs = [];
+  function summarizeBlocLiteRuns(bEnv, runs) {
+    const sorted = runs.slice().sort((a, b) => a.step - b.step || a.dmg - b.dmg);
     let sumDmg = 0;
     let minStep = Infinity;
-    for (let i = 0; i < seeds.length; i++) {
-      const r = simulateBlocBoss(rules, team, daySpec, seeds[i], save, { autoSwitch });
-      runs.push(r);
+    for (let i = 0; i < runs.length; i++) {
+      const r = runs[i];
       sumDmg += r.dmg;
       if (r.step < minStep) minStep = r.step;
     }
-    runs.sort((a, b) => a.step - b.step || a.dmg - b.dmg);
-    const med = runs[runs.length >> 1];
+    const med = sorted[sorted.length >> 1];
     const avgDmg = Math.round(sumDmg / runs.length);
-    const nextStepDmgNeeded = med.step >= top ? 0 : Math.max(0, Math.ceil(med.pct * blocBossAt(rules, daySpec.boss, med.step, daySpec.taste).hp));
+    const nextStepDmgNeeded = med.step >= bEnv.top ? 0 : Math.max(0, Math.ceil(med.pct * bEnv.bossSteps[med.step].hp));
     return {
       step: med.step,
       minStep: Number.isFinite(minStep) ? minStep : med.step,
@@ -17075,6 +17464,15 @@
       rb: med.rb,
       nextStepDmgNeeded
     };
+  }
+  var BLOC_EVAL_SEEDS = 9;
+  function buildBlocEvalSeeds(daySpec, count = BLOC_EVAL_SEEDS) {
+    const n = Math.max(1, Math.floor(count));
+    const seeds = [];
+    for (let i = 0; i < n; i++) {
+      seeds.push(fnv323(`bloc-eval|v0.6.332|${daySpec.day}|${daySpec.boss}|${daySpec.taste}|${i}`));
+    }
+    return seeds;
   }
   function isBetterBlocEval(cand, base) {
     if (cand.rb !== base.rb) return cand.rb > base.rb;
@@ -17182,32 +17580,171 @@
       }
       return picked;
     };
-    const sortedByBanDps = allCandidates.slice().sort((a, b) => b.dps - a.dps);
-    const sortedByBaseDps = allCandidates.slice().sort((a, b) => b.baseDps - a.baseDps);
+    const sortedByBanDps = allCandidates.slice().sort((a, b) => b.dps - a.dps || (a.p.mon.uid ?? "").localeCompare(b.p.mon.uid ?? ""));
+    const sortedByBaseDps = allCandidates.slice().sort((a, b) => b.baseDps - a.baseDps || (a.p.mon.uid ?? "").localeCompare(b.p.mon.uid ?? ""));
     const pickedBan = pickTeamFromSorted(sortedByBanDps);
     const pickedBase = pickTeamFromSorted(sortedByBaseDps);
+    if (opts.abortIfNoUidInSwapPool) {
+      const set = opts.abortIfNoUidInSwapPool;
+      const topBan = sortedByBanDps.slice(0, Math.min(sortedByBanDps.length, 30));
+      const topBase = sortedByBaseDps.slice(0, Math.min(sortedByBaseDps.length, 30));
+      const hasHit = topBan.some((x) => Boolean(x.p.mon.uid && set.has(x.p.mon.uid))) || topBase.some((x) => Boolean(x.p.mon.uid && set.has(x.p.mon.uid))) || pickedBan.some((x) => Boolean(x.p.mon.uid && set.has(x.p.mon.uid))) || pickedBase.some((x) => Boolean(x.p.mon.uid && set.has(x.p.mon.uid)));
+      if (!hasHit) return null;
+    }
     const evalSeedCount = Math.max(1, Math.floor(opts.evalSeeds ?? BLOC_EVAL_SEEDS));
     const evalSeeds = buildBlocEvalSeeds(daySpec, evalSeedCount);
+    const bEnv = compileBlocEnv(rules, daySpec);
+    const compiledUnitCache = /* @__PURE__ */ new WeakMap();
+    const getCompiledUnit = (m) => {
+      let hit = compiledUnitCache.get(m);
+      if (!hit) {
+        hit = compileBlocUnit(bEnv, m, ctx);
+        compiledUnitCache.set(m, hit);
+      }
+      return hit;
+    };
+    const runSeedsForUnits = (units, seeds) => {
+      const out = new Array(seeds.length);
+      for (let i = 0; i < seeds.length; i++) {
+        out[i] = runBlocCompiledOnce(bEnv, units, seeds[i]);
+      }
+      return out;
+    };
     const hasAnyBan = pickedBan.some((x) => x.needBanKeys.length > 0);
-    const baseEval = evaluateBlocTeamMultiSeed(
-      rules,
-      pickedBase.map((x) => x.p.mon),
-      daySpec,
-      evalSeeds,
-      save,
-      autoSwitch
-    );
-    const banEval = hasAnyBan ? evaluateBlocTeamMultiSeed(
-      rules,
-      pickedBan.map((x) => x.simMon),
-      daySpec,
-      evalSeeds,
-      save,
-      autoSwitch
-    ) : baseEval;
+    const baseRuns = runSeedsForUnits(pickedBase.map((x) => getCompiledUnit(x.p.mon)), evalSeeds);
+    const baseEval = summarizeBlocLiteRuns(bEnv, baseRuns);
+    const banRuns = hasAnyBan ? runSeedsForUnits(pickedBan.map((x) => getCompiledUnit(x.simMon)), evalSeeds) : baseRuns;
+    const banEval = hasAnyBan ? summarizeBlocLiteRuns(bEnv, banRuns) : baseEval;
     const useBan = hasAnyBan && isBetterBlocEval(banEval, baseEval);
-    const chosenPicked = useBan ? pickedBan : pickedBase;
-    const sim = useBan ? banEval : baseEval;
+    let chosenPicked = (useBan ? pickedBan : pickedBase).slice();
+    let sim = useBan ? banEval : baseEval;
+    let chosenRuns = useBan ? banRuns : baseRuns;
+    const candOrder = useBan ? sortedByBanDps : sortedByBaseDps;
+    const swapPool = candOrder.slice(0, Math.min(candOrder.length, 30));
+    const monOf = (x) => useBan ? x.simMon : x.p.mon;
+    const fastSeedN = Math.min(3, evalSeeds.length);
+    const fastSeeds = evalSeeds.slice(0, fastSeedN);
+    const restSeeds = evalSeeds.slice(fastSeedN);
+    if (chosenPicked.length > 0 && swapPool.length > chosenPicked.length) {
+      for (let i = 0; i < swapPool.length; i++) getCompiledUnit(monOf(swapPool[i]));
+      const swapMeta = swapPool.map((cand) => {
+        const m = cand.p.mon;
+        const isMega = isMegaId(rules, m.id);
+        return {
+          cand,
+          uid: m.uid ?? "",
+          id: m.id,
+          isMega,
+          bk: isMega ? null : beingOf(rules, m),
+          unit: getCompiledUnit(monOf(cand))
+        };
+      });
+      const chosenUnits = chosenPicked.map((x) => getCompiledUnit(monOf(x)));
+      const diedMaskOfRuns = (runs) => {
+        let mask = 0;
+        for (let i = 0; i < runs.length; i++) mask |= runs[i].diedMask;
+        return mask;
+      };
+      let chosenDiedMask = diedMaskOfRuns(chosenRuns);
+      let bestFast = fastSeedN < evalSeeds.length ? summarizeBlocLiteRuns(bEnv, chosenRuns.slice(0, fastSeedN)) : sim;
+      const nStepsCheck = bEnv.bossSteps.length;
+      const isDmgDominatedBySurviving = (candUnit, curUnit) => {
+        const a = candUnit.dmgFactorByStep;
+        const b = curUnit.dmgFactorByStep;
+        for (let s = 0; s < nStepsCheck; s++) {
+          if (a[s] > b[s]) return false;
+        }
+        return true;
+      };
+      const maxPasses = 2;
+      for (let pass = 0; pass < maxPasses; pass++) {
+        let passImproved = false;
+        for (let slot = 0; slot < chosenPicked.length; slot++) {
+          const restUids = /* @__PURE__ */ new Set();
+          const restBeings = /* @__PURE__ */ new Set();
+          const restIds = [];
+          let restHasMega = false;
+          for (let k = 0; k < chosenPicked.length; k++) {
+            if (k === slot) continue;
+            const m = chosenPicked[k].p.mon;
+            if (m.uid) restUids.add(m.uid);
+            restIds.push(m.id);
+            if (isMegaId(rules, m.id)) {
+              restHasMega = true;
+            } else {
+              const bk = beingOf(rules, m);
+              if (bk) restBeings.add(bk);
+            }
+          }
+          let slotBestItem = null;
+          let slotBestUnit = null;
+          let slotBestEval = sim;
+          let slotBestFast = bestFast;
+          let slotBestDiedMask = chosenDiedMask;
+          let curSlotUnit = chosenUnits[slot];
+          let curSlotSurvivedAll = (chosenDiedMask & 1 << slot) === 0;
+          const curSlotUid = chosenPicked[slot].p.mon.uid ?? "";
+          for (let ci = 0; ci < swapMeta.length; ci++) {
+            const sm = swapMeta[ci];
+            if (sm.uid === curSlotUid || restUids.has(sm.uid)) continue;
+            if (sm.isMega ? restHasMega : sm.bk !== null && restBeings.has(sm.bk)) continue;
+            let apart = false;
+            for (let ri = 0; ri < restIds.length; ri++) {
+              if (teamApart(rules, sm.id, restIds[ri])) {
+                apart = true;
+                break;
+              }
+            }
+            if (apart) continue;
+            if (curSlotSurvivedAll && isDmgDominatedBySurviving(sm.unit, curSlotUnit)) {
+              continue;
+            }
+            const trialUnits = chosenUnits.slice();
+            trialUnits[slot] = sm.unit;
+            if (fastSeedN < evalSeeds.length) {
+              const fastRuns = runSeedsForUnits(trialUnits, fastSeeds);
+              const fastEv = summarizeBlocLiteRuns(bEnv, fastRuns);
+              if (fastEv.rb < slotBestFast.rb || fastEv.rb === slotBestFast.rb && fastEv.step < slotBestFast.step || fastEv.rb === slotBestFast.rb && fastEv.step === slotBestFast.step && fastEv.dmg < slotBestFast.dmg * 0.985) {
+                continue;
+              }
+              const restRuns = runSeedsForUnits(trialUnits, restSeeds);
+              const fullRuns = fastRuns.concat(restRuns);
+              const fullEv = summarizeBlocLiteRuns(bEnv, fullRuns);
+              if (isBetterBlocEval(fullEv, slotBestEval)) {
+                slotBestItem = sm.cand;
+                slotBestUnit = sm.unit;
+                slotBestEval = fullEv;
+                slotBestFast = fastEv;
+                slotBestDiedMask = diedMaskOfRuns(fullRuns);
+                curSlotUnit = sm.unit;
+                curSlotSurvivedAll = (slotBestDiedMask & 1 << slot) === 0;
+              }
+            } else {
+              const fullRuns = runSeedsForUnits(trialUnits, evalSeeds);
+              const fullEv = summarizeBlocLiteRuns(bEnv, fullRuns);
+              if (isBetterBlocEval(fullEv, slotBestEval)) {
+                slotBestItem = sm.cand;
+                slotBestUnit = sm.unit;
+                slotBestEval = fullEv;
+                slotBestFast = fullEv;
+                slotBestDiedMask = diedMaskOfRuns(fullRuns);
+                curSlotUnit = sm.unit;
+                curSlotSurvivedAll = (slotBestDiedMask & 1 << slot) === 0;
+              }
+            }
+          }
+          if (slotBestItem && slotBestUnit) {
+            chosenPicked[slot] = slotBestItem;
+            chosenUnits[slot] = slotBestUnit;
+            sim = slotBestEval;
+            bestFast = slotBestFast;
+            chosenDiedMask = slotBestDiedMask;
+            passImproved = true;
+          }
+        }
+        if (!passImproved) break;
+      }
+    }
     const rbMax = steps.slice(1).reduce((a, x) => a + (x.rb ?? 0), 0);
     const stepName = blocStepName(rules, sim.step, daySpec.taste);
     const tasteZh = TASTE_ZH[daySpec.taste] ?? (daySpec.taste === cf.MULTI.TASTE ? "全口味" : "混合口味");
