@@ -7003,14 +7003,10 @@
     };
     const actionTier = (a) => {
       const st = input.bays[a.bay]?.st;
-      if (a.t === "collect") {
-        if (st === "done") return 0;
-        if (st === "run") return 2;
-        return 1;
-      }
-      return st === "done" ? 0 : 1;
+      if (a.t === "collect" && st === "run") return 1;
+      return 0;
     };
-    const pref = (a) => actionTier(a) * 16 + a.bay;
+    const pref = (a) => actionTier(a) * 64 + a.bay * 2 + (a.t === "collect" ? 0 : 1);
     const best = solveUgExpectimax(input.M, input.rt, input.val, pref, {
       now: curNow,
       avail,
@@ -8492,6 +8488,58 @@
     }
     return foeHits * fF;
   }
+  function ensureLv100BlkCache(m, rules, maxFloors, lv100Tbl, needBlockIdx) {
+    let c = m._lv100BlkCache;
+    const totalBlocks = Math.ceil(maxFloors / 10);
+    if (!c || c.rules !== rules || c.maxFloors !== maxFloors) {
+      const wLen = m.wildPw.length;
+      const gLen = m.guardPw.length;
+      c = {
+        rules,
+        maxFloors,
+        wildLen: wLen,
+        guardLen: gLen,
+        filledBlocks: 0,
+        wildCost: new Float64Array(totalBlocks * wLen),
+        wildCapped: new Float64Array(totalBlocks * wLen),
+        wildSwitchHit: new Float64Array(totalBlocks * wLen),
+        guardCost: new Float64Array(totalBlocks * gLen),
+        guardInv: new Float64Array(totalBlocks * gLen)
+      };
+      m._lv100BlkCache = c;
+    }
+    while (c.filledBlocks <= needBlockIdx) {
+      const bIdx = c.filledBlocks;
+      const blk = bIdx * 10;
+      const flStart = blk + 1;
+      const flEnd = Math.min(maxFloors, blk + 10);
+      const midFl = Math.round((flStart + flEnd) * 0.5);
+      const wOff = midFl * 3;
+      const wOurSc = lv100Tbl.wild[wOff];
+      const wFoeSc = lv100Tbl.wild[wOff + 1];
+      const wSpeSc = lv100Tbl.wild[wOff + 2];
+      const wBase = bIdx * c.wildLen;
+      for (let wi = 0; wi < c.wildLen; wi++) {
+        const pw = m.wildPw[wi];
+        const cost = calcUgHpCostVsFoeRaw(pw, wOurSc, wFoeSc, wSpeSc);
+        c.wildCost[wBase + wi] = cost;
+        c.wildCapped[wBase + wi] = cost < 0.85 ? cost : 0.85;
+        c.wildSwitchHit[wBase + wi] = pw.foeFrac * wFoeSc;
+      }
+      const gOff = flEnd * 3;
+      const gOurSc = lv100Tbl.guard[gOff];
+      const gFoeSc = lv100Tbl.guard[gOff + 1];
+      const gSpeSc = lv100Tbl.guard[gOff + 2];
+      const gBase = bIdx * c.guardLen;
+      for (let gi = 0; gi < c.guardLen; gi++) {
+        const cost = calcUgHpCostVsFoeRaw(m.guardPw[gi], gOurSc, gFoeSc, gSpeSc);
+        c.guardCost[gBase + gi] = cost;
+        c.guardInv[gBase + gi] = 1 / (cost > 0.02 ? cost : 0.02);
+      }
+      c.filledBlocks = bIdx + 1;
+    }
+    return c;
+  }
   var UG_BATCH_EXTRAS = /* @__PURE__ */ new WeakMap();
   var UG_RULES_CACHE_IDS = /* @__PURE__ */ new WeakMap();
   var NEXT_UG_RULES_CACHE_ID = 1;
@@ -8566,6 +8614,90 @@
     let expFloors = Math.max(0, startFloor - 1);
     let carryHpPool = activeN;
     const lv100Tbl = avgAllyLv === 100 ? getFoeScaleLv100Table(rules, maxFloors) : null;
+    if (startFloor === 1 && lv100Tbl !== null && activeN === 3) {
+      const m0 = matchups[0];
+      const m1 = matchups[1];
+      const m2 = matchups[2];
+      const invWildLen = 1 / Math.max(1, wildLen);
+      const invGuardLen = 1 / Math.max(1, guardLen);
+      const switchFac = 2 / 3 * 0.25;
+      let bIdx = 0;
+      for (let blk = 0; blk < maxFloors; blk += 10, bIdx++) {
+        const flStart = blk + 1;
+        const flEnd = Math.min(maxFloors, blk + 10);
+        const midFl = Math.round((flStart + flEnd) * 0.5);
+        const c0 = ensureLv100BlkCache(m0, rules, maxFloors, lv100Tbl, bIdx);
+        const c1 = ensureLv100BlkCache(m1, rules, maxFloors, lv100Tbl, bIdx);
+        const c2 = ensureLv100BlkCache(m2, rules, maxFloors, lv100Tbl, bIdx);
+        const wBase = bIdx * wildLen;
+        const wC0 = c0.wildCost;
+        const wC1 = c1.wildCost;
+        const wC2 = c2.wildCost;
+        const wCap0 = c0.wildCapped;
+        const wCap1 = c1.wildCapped;
+        const wCap2 = c2.wildCapped;
+        const wSw0 = c0.wildSwitchHit;
+        const wSw1 = c1.wildSwitchHit;
+        const wSw2 = c2.wildSwitchHit;
+        let avgWildCost = 0;
+        for (let wi = 0; wi < wildLen; wi++) {
+          const idx = wBase + wi;
+          const a0 = wC0[idx];
+          const a1 = wC1[idx];
+          const a2 = wC2[idx];
+          let bestC = a0;
+          let bestSw = wSw0[idx];
+          if (a1 < bestC) {
+            bestC = a1;
+            bestSw = wSw1[idx];
+          }
+          if (a2 < bestC) {
+            bestC = a2;
+            bestSw = wSw2[idx];
+          }
+          const avgC = (wCap0[idx] + wCap1[idx] + wCap2[idx]) / 3;
+          const swC = bestC + bestSw * switchFac;
+          avgWildCost += avgC < swC ? avgC : swC;
+        }
+        avgWildCost *= invWildLen;
+        const extraF = midFl > efFrom && efTo > efFrom ? efMax * Math.min(1, (midFl - efFrom) / (efTo - efFrom)) : 0;
+        const hpBurnPerFloor = avgWildCost * (1 + extraF);
+        const effPool = 0.65 * 3 + 0.35 * carryHpPool;
+        const floorsInBlk = flEnd - flStart + 1;
+        const wildRatio = hpBurnPerFloor * 13.7 * (floorsInBlk / 10) / Math.max(0.4, effPool);
+        const pWildBlock = 1 / (1 + Math.pow(Math.max(0, wildRatio), 3.2));
+        const gBase = bIdx * guardLen;
+        const gC0 = c0.guardCost;
+        const gC1 = c1.guardCost;
+        const gC2 = c2.guardCost;
+        const gI0 = c0.guardInv;
+        const gI1 = c1.guardInv;
+        const gI2 = c2.guardInv;
+        let pGuardSurv = 0;
+        let avgGuardRemHp = 0;
+        for (let gi = 0; gi < guardLen; gi++) {
+          const idx = gBase + gi;
+          let bestGuardC = gC0[idx];
+          const gc1 = gC1[idx];
+          const gc2 = gC2[idx];
+          if (gc1 < bestGuardC) bestGuardC = gc1;
+          if (gc2 < bestGuardC) bestGuardC = gc2;
+          const totalKills = gI0[idx] + gI1[idx] + gI2[idx];
+          pGuardSurv += 1 / (1 + Math.pow(0.96 / Math.max(0.02, totalKills), 6.8));
+          avgGuardRemHp += Math.max(
+            0,
+            3 - Math.min(3, bestGuardC * 0.85 + 1 / Math.max(0.1, totalKills) * 0.55)
+          );
+        }
+        pGuardSurv *= invGuardLen;
+        carryHpPool = Math.max(0.3, Math.min(3, avgGuardRemHp * invGuardLen));
+        const pBlock = pWildBlock * pGuardSurv;
+        expFloors += survProb * (pWildBlock * floorsInBlk * 0.5 + pBlock * floorsInBlk * 0.5);
+        survProb *= pBlock;
+        if (survProb < 2e-3) break;
+      }
+      return Math.min(maxFloors, Math.max(1, Math.round(expFloors)));
+    }
     for (let blk = Math.floor((startFloor - 1) / 10) * 10; blk < maxFloors; blk += 10) {
       const flStart = Math.max(startFloor, blk + 1);
       const flEnd = Math.min(maxFloors, blk + 10);
@@ -9588,12 +9720,13 @@
           beingKey: mega ? null : beingOf(rules, fo.mon)
         };
       });
-      const boxPowerTop = ownMeta.filter((c) => c.ownerModelBayIdx === null).sort((a, b) => b.basePower - a.basePower || a.uid.localeCompare(b.uid)).slice(0, 18);
-      const friendPowerTop = friendMeta.slice().sort((a, b) => b.basePower - a.basePower || a.uid.localeCompare(b.uid)).slice(0, 10);
+      const boxPowerTop = ownMeta.filter((c) => c.ownerModelBayIdx === null).sort((a, b) => b.basePower - a.basePower || a.uid.localeCompare(b.uid)).slice(0, 24);
+      const friendPowerTop = friendMeta.slice().sort((a, b) => b.basePower - a.basePower || a.uid.localeCompare(b.uid)).slice(0, 12);
       const numThemes2 = themeKeys.length;
       const themeToIdx2 = /* @__PURE__ */ new Map();
       for (let ti = 0; ti < numThemes2; ti++) themeToIdx2.set(themeKeys[ti], ti);
       const topOwnByTheme = new Array(numThemes2);
+      const scalarTop2UidsByTheme = new Array(numThemes2);
       const topFriendsGeoByTheme = new Array(numThemes2);
       const topFriendsNonGeoByTheme = new Array(numThemes2);
       const basePickedFloorsByTheme2 = new Int32Array(numThemes2);
@@ -9608,8 +9741,11 @@
           else slotMeta.push({ c, sc });
         }
         boxScalar.sort((a, b) => b.sc - a.sc || a.c.uid.localeCompare(b.c.uid));
+        const scalarTop2Set = /* @__PURE__ */ new Set();
+        for (let i = 0; i < Math.min(2, boxScalar.length); i++) scalarTop2Set.add(boxScalar[i].c.uid);
+        scalarTop2UidsByTheme[ti] = scalarTop2Set;
         const mergedMap = /* @__PURE__ */ new Map();
-        for (let i = 0; i < Math.min(14, boxScalar.length); i++) {
+        for (let i = 0; i < Math.min(18, boxScalar.length); i++) {
           const item = boxScalar[i];
           mergedMap.set(item.c.uid, item);
         }
@@ -9658,7 +9794,7 @@
         if (friendMeta.length > 0) {
           const fScalar = friendMeta.map((fm) => ({ fm, sc: scoreMonCached(rules, fm.fo.mon, th, ctx2, batchCache) })).sort((a, b) => b.sc - a.sc || a.fm.uid.localeCompare(b.fm.uid));
           const fMergedMap = /* @__PURE__ */ new Map();
-          for (let i = 0; i < Math.min(10, fScalar.length); i++) fMergedMap.set(fScalar[i].fm.uid, fScalar[i]);
+          for (let i = 0; i < Math.min(12, fScalar.length); i++) fMergedMap.set(fScalar[i].fm.uid, fScalar[i]);
           for (let i = 0; i < friendPowerTop.length; i++) {
             const fm = friendPowerTop[i];
             if (!fMergedMap.has(fm.uid)) {
@@ -9673,8 +9809,24 @@
             isMega: fm.isMega,
             beingKey: fm.beingKey
           }));
-          topFriendsGeoByTheme[ti] = fScored.slice().sort((a, b) => b.soloAnaF - a.soloAnaF || b.score - a.score || b.fo.lootBonus - a.fo.lootBonus || a.uid.localeCompare(b.uid)).slice(0, 8);
-          topFriendsNonGeoByTheme[ti] = fScored.slice().sort((a, b) => b.soloAnaF + b.fo.lootBonus * 35 - (a.soloAnaF + a.fo.lootBonus * 35) || b.score - a.score || a.uid.localeCompare(b.uid)).slice(0, 8);
+          topFriendsGeoByTheme[ti] = fScored.slice().sort((a, b) => b.soloAnaF - a.soloAnaF || b.score - a.score || b.fo.lootBonus - a.fo.lootBonus || a.uid.localeCompare(b.uid)).slice(0, 10);
+          const bySolo = fScored.slice().sort((a, b) => b.soloAnaF - a.soloAnaF || b.score - a.score || a.uid.localeCompare(b.uid));
+          const byBoost = fScored.slice().sort((a, b) => b.soloAnaF + b.fo.lootBonus * 35 - (a.soloAnaF + a.fo.lootBonus * 35) || b.score - a.score || a.uid.localeCompare(b.uid));
+          const seenF = /* @__PURE__ */ new Set();
+          const nonGeoList = [];
+          for (let i = 0; i < Math.min(8, bySolo.length); i++) {
+            const x = bySolo[i];
+            seenF.add(x.uid);
+            nonGeoList.push(x);
+          }
+          for (let i = 0; i < Math.min(6, byBoost.length) && nonGeoList.length < 12; i++) {
+            const x = byBoost[i];
+            if (!seenF.has(x.uid)) {
+              seenF.add(x.uid);
+              nonGeoList.push(x);
+            }
+          }
+          topFriendsNonGeoByTheme[ti] = nonGeoList;
         } else {
           topFriendsGeoByTheme[ti] = [];
           topFriendsNonGeoByTheme[ti] = [];
@@ -9753,6 +9905,7 @@
       }
       const ownGidsByTheme2 = new Array(numThemes2);
       const ownBayBitsByTheme2 = new Array(numThemes2);
+      const ownScalarTop2ByTheme2 = new Array(numThemes2);
       const ownBitLoByTheme2 = new Array(numThemes2);
       const ownBitHiByTheme2 = new Array(numThemes2);
       const gidHasAnyHi2 = new Uint8Array(G3);
@@ -9781,8 +9934,10 @@
       };
       for (let ti = 0; ti < numThemes2; ti++) {
         const ownList = topOwnByTheme[ti];
+        const scalarTop2Set = scalarTop2UidsByTheme[ti];
         const ownGids = new Int32Array(ownList.length);
         const ownBayBits = new Int32Array(ownList.length);
+        const ownScalarTop2 = new Uint8Array(ownList.length);
         const ownBitLo = new Int32Array(G3);
         const ownBitHi = new Int32Array(G3);
         for (let i = 0; i < ownList.length; i++) {
@@ -9790,6 +9945,7 @@
           const gid = uidToGid.get(item.uid);
           ownGids[i] = gid;
           ownBayBits[i] = item.ownerModelBayIdx !== null ? 1 << item.ownerModelBayIdx : 0;
+          ownScalarTop2[i] = item.ownerModelBayIdx === null && scalarTop2Set.has(item.uid) ? 1 : 0;
           if (i < 30 && ownBitLo[gid] === 0 && ownBitHi[gid] === 0) ownBitLo[gid] = 1 << i;
           else if (i >= 30 && i < 60 && ownBitLo[gid] === 0 && ownBitHi[gid] === 0) {
             ownBitHi[gid] = 1 << i - 30;
@@ -9798,6 +9954,7 @@
         }
         ownGidsByTheme2[ti] = ownGids;
         ownBayBitsByTheme2[ti] = ownBayBits;
+        ownScalarTop2ByTheme2[ti] = ownScalarTop2;
         ownBitLoByTheme2[ti] = ownBitLo;
         ownBitHiByTheme2[ti] = ownBitHi;
         const fg = packFriends(topFriendsGeoByTheme[ti]);
@@ -9828,6 +9985,7 @@
         basePickedFloorsByTheme: basePickedFloorsByTheme2,
         ownGidsByTheme: ownGidsByTheme2,
         ownBayBitsByTheme: ownBayBitsByTheme2,
+        ownScalarTop2ByTheme: ownScalarTop2ByTheme2,
         ownBitLoByTheme: ownBitLoByTheme2,
         ownBitHiByTheme: ownBitHiByTheme2,
         gidHasAnyHi: gidHasAnyHi2,
@@ -9839,7 +9997,10 @@
         friendIdIdxsByThemeNonGeo,
         friendLootByThemeNonGeo,
         friendLegendByThemeNonGeo,
-        teamFloorsByTheme: teamFloorsByTheme2
+        teamFloorsByTheme: teamFloorsByTheme2,
+        rawOwnTriplesByTheme: new Array(numThemes2),
+        rawFriendTriplesGeoByTheme: new Array(numThemes2),
+        rawFriendTriplesNonGeoByTheme: new Array(numThemes2)
       };
       if (sharedMap && sharedKey) sharedMap.set(sharedKey, base);
     }
@@ -9857,6 +10018,7 @@
       basePickedFloorsByTheme,
       ownGidsByTheme,
       ownBayBitsByTheme,
+      ownScalarTop2ByTheme,
       ownBitLoByTheme,
       ownBitHiByTheme,
       gidHasAnyHi,
@@ -9866,22 +10028,19 @@
     const modeTable = buildUgModeFloorTable(rules, save, megaOpen, planMode);
     const valFromFloors = (estFloors, lootBonus) => {
       if (estFloors <= 0) return 0;
+      const fbGain = lootBonus > 0 ? Math.round(((modeTable.bestMoney[estFloors] ?? 0) + (modeTable.bestShards[estFloors] ?? 0) * SHARD_VALUE_WEIGHT) * lootBonus) : 0;
       if (geoTier > 0) {
         const gVal = modeTable.bestGeo[estFloors] ?? 0;
         const baseVal2 = modeTable.bestBaseVal[estFloors] ?? 0;
-        const fbGain2 = lootBonus > 0 ? ((modeTable.bestMoney[estFloors] ?? 0) + (modeTable.bestShards[estFloors] ?? 0) * SHARD_VALUE_WEIGHT) * lootBonus : 0;
-        return gVal * 1e5 + (baseVal2 + fbGain2) * 1e-3;
+        return gVal * 1e5 + (baseVal2 + fbGain) * 1e-3;
       }
       if (planMode === "fastest") {
         const durMs = modeTable.bestDurMs[estFloors] ?? 0;
         const baseVal2 = modeTable.bestBaseVal[estFloors] ?? 0;
-        const fbGain2 = lootBonus > 0 ? ((modeTable.bestMoney[estFloors] ?? 0) + (modeTable.bestShards[estFloors] ?? 0) * SHARD_VALUE_WEIGHT) * lootBonus : 0;
-        return Math.round(baseVal2 + fbGain2) - Math.round(durMs * 5e-3);
+        return Math.round(baseVal2 + fbGain) - Math.round(durMs * 5e-3);
       }
       const baseVal = modeTable.bestBaseVal[estFloors] ?? 0;
-      if (!(lootBonus > 0)) return Math.round(baseVal);
-      const fbGain = ((modeTable.bestMoney[estFloors] ?? 0) + (modeTable.bestShards[estFloors] ?? 0) * SHARD_VALUE_WEIGHT) * lootBonus;
-      return Math.round(baseVal + fbGain);
+      return Math.round(baseVal) + fbGain;
     };
     const themeBaseScore = {};
     for (let ti = 0; ti < numThemes; ti++) {
@@ -9903,13 +10062,16 @@
     const fIdIdxsArr = geoTier > 0 ? base.friendIdIdxsByThemeGeo : base.friendIdIdxsByThemeNonGeo;
     const fLootArr = geoTier > 0 ? base.friendLootByThemeGeo : base.friendLootByThemeNonGeo;
     const fLegArr = geoTier > 0 ? base.friendLegendByThemeGeo : base.friendLegendByThemeNonGeo;
+    const rawFriendArr = geoTier > 0 ? base.rawFriendTriplesGeoByTheme : base.rawFriendTriplesNonGeoByTheme;
     const themePacks = new Array(numThemes);
     for (let ti = 0; ti < numThemes; ti++) {
       const oGids = ownGidsByTheme[ti];
       themePacks[ti] = {
+        ti,
         th: themeKeys[ti],
         ownGids: oGids,
         ownBayBits: ownBayBitsByTheme[ti],
+        ownScalarTop2: ownScalarTop2ByTheme[ti],
         ownBitLo: ownBitLoByTheme[ti],
         ownBitHi: ownBitHiByTheme[ti],
         hasOwnHi: oGids.length > 30,
@@ -9920,7 +10082,8 @@
         teamFloorsByKey: teamFloorsByTheme[ti],
         step0Cache: new Array(16),
         stepCacheByAv: new Array(16),
-        stepCacheStr: /* @__PURE__ */ new Map()
+        stepCacheStr: /* @__PURE__ */ new Map(),
+        sortedCands: null
       };
     }
     const canPackTeamKey = G <= 1024;
@@ -9990,6 +10153,213 @@
     const usedFlag = new Uint8Array(G);
     const usedGidsStack = new Int32Array(Math.max(32, teamSize * 12));
     const usedFriendCounts = new Int32Array(F_IDS);
+    const ensureSortedCands = (tp) => {
+      if (tp.sortedCands !== null) return tp.sortedCands;
+      const ti = tp.ti;
+      let rawOwn = base.rawOwnTriplesByTheme[ti];
+      if (rawOwn === void 0) {
+        const ownGids = tp.ownGids;
+        const ownBayBits = tp.ownBayBits;
+        const ownScalarTop2 = tp.ownScalarTop2;
+        const poolGids = [];
+        const poolBits = [];
+        let boxCnt = 0;
+        for (let i = 0; i < ownGids.length; i++) {
+          const bit = ownBayBits[i];
+          if (bit !== 0) {
+            poolGids.push(ownGids[i]);
+            poolBits.push(bit);
+          } else if (boxCnt < 14) {
+            poolGids.push(ownGids[i]);
+            poolBits.push(0);
+            boxCnt++;
+          } else if (ownScalarTop2[i] !== 0) {
+            poolGids.push(ownGids[i]);
+            poolBits.push(0);
+          }
+        }
+        const n = poolGids.length;
+        const g0Arr = [];
+        const g1Arr = [];
+        const g2Arr = [];
+        const avArr = [];
+        const flArr = [];
+        if (teamSize === 3 && n >= 3) {
+          for (let i = 0; i < n - 2; i++) {
+            const ga = poolGids[i];
+            const ba = poolBits[i];
+            const rowA = ga * G;
+            for (let j = i + 1; j < n - 1; j++) {
+              const gb = poolGids[j];
+              if (conflictTable[rowA + gb] !== 0) continue;
+              const bab = ba | poolBits[j];
+              const rowB = gb * G;
+              for (let k = j + 1; k < n; k++) {
+                const gc = poolGids[k];
+                if (conflictTable[rowA + gc] !== 0 || conflictTable[rowB + gc] !== 0) continue;
+                const fl = evalFloorsForTeamFast(tp, 3, ga, gb, gc, null);
+                g0Arr.push(ga);
+                g1Arr.push(gb);
+                g2Arr.push(gc);
+                avArr.push(bab | poolBits[k]);
+                flArr.push(fl);
+              }
+            }
+          }
+        }
+        const len = g0Arr.length;
+        const fIdxArr = new Int32Array(len).fill(-1);
+        const fIdIdxArr = new Int32Array(len).fill(-1);
+        rawOwn = {
+          len,
+          g0: Int32Array.from(g0Arr),
+          g1: Int32Array.from(g1Arr),
+          g2: Int32Array.from(g2Arr),
+          needAv: Int32Array.from(avArr),
+          fIdx: fIdxArr,
+          fIdIdx: fIdIdxArr,
+          fl: Int32Array.from(flArr),
+          loot: new Float64Array(len)
+        };
+        base.rawOwnTriplesByTheme[ti] = rawOwn;
+      }
+      let rawFr = rawFriendArr[ti];
+      if (rawFr === void 0) {
+        const fGids = tp.friendGids;
+        const fIdIdxs = tp.friendIdIdxs;
+        const fLoots = tp.friendLootBonuses;
+        const fLegBlk = tp.friendLegendBlocked;
+        const fLen = fGids.length;
+        const ownGids = tp.ownGids;
+        const ownBayBits = tp.ownBayBits;
+        const subGids = [];
+        const subBits = [];
+        let boxCnt = 0;
+        for (let i = 0; i < ownGids.length; i++) {
+          const bit = ownBayBits[i];
+          if (bit !== 0) {
+            subGids.push(ownGids[i]);
+            subBits.push(bit);
+          } else if (boxCnt < 10) {
+            subGids.push(ownGids[i]);
+            subBits.push(0);
+            boxCnt++;
+          }
+        }
+        const sn = subGids.length;
+        const g0Arr = [];
+        const g1Arr = [];
+        const g2Arr = [];
+        const avArr = [];
+        const fiArr = [];
+        const fidArr = [];
+        const flArr = [];
+        const lootArr = [];
+        if (teamSize === 3 && fLen > 0 && sn >= 2) {
+          for (let fi = 0; fi < fLen; fi++) {
+            if (fLegBlk[fi] !== 0) continue;
+            const fGid = fGids[fi];
+            const fIdIdx2 = fIdIdxs[fi];
+            const fLoot = fLoots[fi];
+            const rowF = fGid * G;
+            for (let i = 0; i < sn - 1; i++) {
+              const ga = subGids[i];
+              if (conflictTable[rowF + ga] !== 0) continue;
+              const ba = subBits[i];
+              const rowA = ga * G;
+              for (let j = i + 1; j < sn; j++) {
+                const gb = subGids[j];
+                if (conflictTable[rowF + gb] !== 0 || conflictTable[rowA + gb] !== 0) continue;
+                const fl = evalFloorsForTeamFast(tp, 3, fGid, ga, gb, null);
+                g0Arr.push(fGid);
+                g1Arr.push(ga);
+                g2Arr.push(gb);
+                avArr.push(ba | subBits[j]);
+                fiArr.push(fi);
+                fidArr.push(fIdIdx2);
+                flArr.push(fl);
+                lootArr.push(fLoot);
+              }
+            }
+          }
+        }
+        rawFr = {
+          len: g0Arr.length,
+          g0: Int32Array.from(g0Arr),
+          g1: Int32Array.from(g1Arr),
+          g2: Int32Array.from(g2Arr),
+          needAv: Int32Array.from(avArr),
+          fIdx: Int32Array.from(fiArr),
+          fIdIdx: Int32Array.from(fidArr),
+          fl: Int32Array.from(flArr),
+          loot: Float64Array.from(lootArr)
+        };
+        rawFriendArr[ti] = rawFr;
+      }
+      const totalLen = rawOwn.len + rawFr.len;
+      const rawVals = new Float64Array(totalLen);
+      const rawFls = new Int32Array(totalLen);
+      const order = new Int32Array(totalLen);
+      const ownLen = rawOwn.len;
+      for (let i = 0; i < ownLen; i++) {
+        const fl = rawOwn.fl[i];
+        rawFls[i] = fl;
+        rawVals[i] = valFromFloors(fl, 0);
+        order[i] = i;
+      }
+      for (let i = 0; i < rawFr.len; i++) {
+        const fl = rawFr.fl[i];
+        const idx = ownLen + i;
+        rawFls[idx] = fl;
+        rawVals[idx] = valFromFloors(fl, rawFr.loot[i]);
+        order[idx] = idx;
+      }
+      const rawBuckets = new Float64Array(totalLen);
+      if (geoTier > 0) {
+        for (let i = 0; i < totalLen; i++) rawBuckets[i] = Math.round(rawVals[i] * 1e4);
+      } else {
+        for (let i = 0; i < totalLen; i++) rawBuckets[i] = Math.round(rawVals[i]);
+      }
+      order.sort((a, b) => {
+        const db = rawBuckets[b] - rawBuckets[a];
+        if (db !== 0) return db;
+        const df = rawFls[b] - rawFls[a];
+        if (df !== 0) return df;
+        const dv = rawVals[b] - rawVals[a];
+        if (dv !== 0) return dv;
+        return a - b;
+      });
+      const g0 = new Int32Array(totalLen);
+      const g1 = new Int32Array(totalLen);
+      const g2 = new Int32Array(totalLen);
+      const needAv = new Int32Array(totalLen);
+      const fIdx = new Int32Array(totalLen);
+      const fIdIdx = new Int32Array(totalLen);
+      const val = new Float64Array(totalLen);
+      for (let k = 0; k < totalLen; k++) {
+        const src = order[k];
+        if (src < ownLen) {
+          g0[k] = rawOwn.g0[src];
+          g1[k] = rawOwn.g1[src];
+          g2[k] = rawOwn.g2[src];
+          needAv[k] = rawOwn.needAv[src];
+          fIdx[k] = -1;
+          fIdIdx[k] = -1;
+        } else {
+          const j = src - ownLen;
+          g0[k] = rawFr.g0[j];
+          g1[k] = rawFr.g1[j];
+          g2[k] = rawFr.g2[j];
+          needAv[k] = rawFr.needAv[j];
+          fIdx[k] = rawFr.fIdx[j];
+          fIdIdx[k] = rawFr.fIdIdx[j];
+        }
+        val[k] = rawVals[src];
+      }
+      const table = { len: totalLen, g0, g1, g2, needAv, fIdx, fIdIdx, val };
+      tp.sortedCands = table;
+      return table;
+    };
     const pickLegalOwnFast = (tp, stepAvMask, seedGid) => {
       const ownGids = tp.ownGids;
       const ownBayBits = tp.ownBayBits;
@@ -10081,7 +10451,7 @@
       if (canCache && usedLen > 0) {
         if (ownUsedHi === 0 && avMask >= 0 && avMask < 16) {
           avMap = tp.stepCacheByAv[avMask];
-          numKey = fLen === 0 ? ownUsedLo : ownUsedLo * 256 + fBlockedMask;
+          numKey = fLen === 0 ? ownUsedLo : ownUsedLo * 4096 + fBlockedMask;
           if (avMap !== void 0) {
             const hit = avMap.get(numKey);
             if (hit !== void 0) return hit;
@@ -10092,61 +10462,76 @@
           if (hit !== void 0) return hit;
         }
       }
-      let ownPick = pickLegalOwnFast(tp, avMask, -1);
-      let stepTouched = ownPick.usedBayMask;
-      let bestCount = ownPick.count;
-      let bestG0 = ownPick.g0;
-      let bestG1 = ownPick.g1;
-      let bestG2 = ownPick.g2;
-      let bestExtra = ownPick.extra;
-      let bestVal = bestCount > 0 ? valFromFloors(evalFloorsForTeamFast(tp, bestCount, bestG0, bestG1, bestG2, bestExtra), 0) : 0;
-      if (avMask !== 0 && ownPick.usedReleased) {
-        const basePick = pickLegalOwnFast(tp, 0, -1);
-        if (basePick.count >= ownPick.count) {
-          const baseVal = basePick.count > 0 ? valFromFloors(evalFloorsForTeamFast(tp, basePick.count, basePick.g0, basePick.g1, basePick.g2, basePick.extra), 0) : 0;
-          if (baseVal > bestVal + 0.5) {
-            ownPick = basePick;
-            bestCount = basePick.count;
-            bestG0 = basePick.g0;
-            bestG1 = basePick.g1;
-            bestG2 = basePick.g2;
-            bestExtra = basePick.extra;
-            bestVal = baseVal;
-          }
+      let bestCount = 0;
+      let bestG0 = -1;
+      let bestG1 = -1;
+      let bestG2 = -1;
+      let bestExtra = null;
+      let bestVal = 0;
+      let bestFriendIdx = -1;
+      let stepTouched = 0;
+      if (teamSize === 3) {
+        const cands = ensureSortedCands(tp);
+        const cLen = cands.len;
+        const cG0 = cands.g0;
+        const cG1 = cands.g1;
+        const cG2 = cands.g2;
+        const cNeedAv = cands.needAv;
+        const cFIdx = cands.fIdx;
+        const cFIdIdx = cands.fIdIdx;
+        const cVal = cands.val;
+        for (let i = 0; i < cLen; i++) {
+          const nav = cNeedAv[i];
+          if ((nav & avMask) !== nav) continue;
+          const fi = cFIdx[i];
+          if (fi >= 0 && (fBlockedMask & 1 << fi) !== 0) continue;
+          const g0 = cG0[i];
+          if (usedFlag[g0] !== 0) continue;
+          const g1 = cG1[i];
+          if (usedFlag[g1] !== 0) continue;
+          const g2 = cG2[i];
+          if (usedFlag[g2] !== 0) continue;
+          bestCount = 3;
+          bestG0 = g0;
+          bestG1 = g1;
+          bestG2 = g2;
+          bestVal = cVal[i];
+          bestFriendIdx = cFIdIdx[i];
+          stepTouched = nav;
+          break;
         }
       }
-      let bestFriendIdx = -1;
-      if (fLen > 0 && teamSize >= 1) {
-        const minNeed = teamSize < ownPick.count ? teamSize : ownPick.count;
-        const fGids = tp.friendGids;
-        const fIdIdxs = tp.friendIdIdxs;
-        const fLoots = tp.friendLootBonuses;
-        for (let fi = 0; fi < fLen; fi++) {
-          if ((fBlockedMask & 1 << fi) !== 0) continue;
-          const fGid = fGids[fi];
-          const fLoot = fLoots[fi];
-          let cand = pickLegalOwnFast(tp, avMask, fGid);
-          stepTouched |= cand.usedBayMask;
-          if (cand.count < minNeed) continue;
-          let val = valFromFloors(evalFloorsForTeamFast(tp, cand.count, cand.g0, cand.g1, cand.g2, cand.extra), fLoot);
-          if (avMask !== 0 && cand.usedReleased) {
-            const baseCand = pickLegalOwnFast(tp, 0, fGid);
-            if (baseCand.count >= cand.count) {
-              const baseVal = valFromFloors(evalFloorsForTeamFast(tp, baseCand.count, baseCand.g0, baseCand.g1, baseCand.g2, baseCand.extra), fLoot);
-              if (baseVal > val + 0.5) {
-                cand = baseCand;
-                val = baseVal;
-              }
+      if (bestCount === 0) {
+        const ownPick = pickLegalOwnFast(tp, avMask, -1);
+        stepTouched |= ownPick.usedBayMask;
+        bestCount = ownPick.count;
+        bestG0 = ownPick.g0;
+        bestG1 = ownPick.g1;
+        bestG2 = ownPick.g2;
+        bestExtra = ownPick.extra;
+        bestVal = bestCount > 0 ? valFromFloors(evalFloorsForTeamFast(tp, bestCount, bestG0, bestG1, bestG2, bestExtra), 0) : 0;
+        if (fLen > 0 && teamSize >= 1) {
+          const minNeed = teamSize < ownPick.count ? teamSize : ownPick.count;
+          const fGids = tp.friendGids;
+          const fIdIdxs = tp.friendIdIdxs;
+          const fLoots = tp.friendLootBonuses;
+          for (let fi = 0; fi < fLen; fi++) {
+            if ((fBlockedMask & 1 << fi) !== 0) continue;
+            const fGid = fGids[fi];
+            const fLoot = fLoots[fi];
+            const cand = pickLegalOwnFast(tp, avMask, fGid);
+            stepTouched |= cand.usedBayMask;
+            if (cand.count < minNeed) continue;
+            const v = valFromFloors(evalFloorsForTeamFast(tp, cand.count, cand.g0, cand.g1, cand.g2, cand.extra), fLoot);
+            if (v > bestVal + 0.5) {
+              bestVal = v;
+              bestCount = cand.count;
+              bestG0 = cand.g0;
+              bestG1 = cand.g1;
+              bestG2 = cand.g2;
+              bestExtra = cand.extra;
+              bestFriendIdx = fIdIdxs[fi];
             }
-          }
-          if (val > bestVal + 0.5) {
-            bestVal = val;
-            bestCount = cand.count;
-            bestG0 = cand.g0;
-            bestG1 = cand.g1;
-            bestG2 = cand.g2;
-            bestExtra = cand.extra;
-            bestFriendIdx = fIdIdxs[fi];
           }
         }
       }
@@ -11864,19 +12249,15 @@
       }
       const picked = new Array(segLen).fill(false);
       const orderIdx = [];
-      const slotPriority = (localIdx) => {
-        const slot = segSlots[localIdx];
-        return [slot.st === "done" ? 1 : 0, -slot.bayIdx];
-      };
       for (let step = 0; step < segLen; step++) {
         let bestU = -1;
-        let bestP = [-Infinity, -Infinity];
+        let bestBayIdx = Infinity;
         for (let u = 0; u < segLen; u++) {
           if (picked[u] || indeg[u] !== 0) continue;
-          const p = slotPriority(u);
-          if (bestU < 0 || p[0] > bestP[0] || p[0] === bestP[0] && p[1] > bestP[1]) {
+          const bIdx = segSlots[u].bayIdx;
+          if (bestU < 0 || bIdx < bestBayIdx) {
             bestU = u;
-            bestP = p;
+            bestBayIdx = bIdx;
           }
         }
         if (bestU < 0) break;
@@ -12139,11 +12520,9 @@
         const missingNextOccCount = parsedBays.filter((b) => b.st !== "empty" && b.curTheme !== null && b.next === null).length;
         const hasExplicitWaitConstraint = opts.maxWaitMs !== void 0 || opts.forbidCrossDayNight !== void 0;
         const dayEndMs = parisDayEndsMs(nowMs);
-        const hasSameDayRunningBay = parsedBays.some(
-          (b) => b.st === "run" && b.endMs !== null && b.endMs < dayEndMs
-        );
+        const hasRunningBay = parsedBays.some((b) => b.st === "run");
         const explicitZeroWait = planMode === "fastest" || opts.maxWaitMs !== void 0 && Number.isFinite(opts.maxWaitMs) && opts.maxWaitMs <= 0;
-        const useSameParisDayWait = explicitZeroWait ? false : opts.sameParisDayWait !== void 0 ? opts.sameParisDayWait : !hasExplicitWaitConstraint && hasSameDayRunningBay;
+        const useSameParisDayWait = explicitZeroWait ? false : opts.sameParisDayWait !== void 0 ? opts.sameParisDayWait : !hasExplicitWaitConstraint && hasRunningBay;
         const explicitMaxWaitMs = explicitZeroWait ? 0 : effectiveMaxHoldWaitMs({ maxWaitMs: opts.maxWaitMs });
         for (const b of parsedBays) {
           const bothThemesMissing = b.curTheme === null && b.next === null;
@@ -12183,6 +12562,7 @@
         const H = Math.min(capacity.effCap, immCanCount + nearRunCanCount);
         let holdRes = null;
         let classified = null;
+        let leafValFn = null;
         if (modelToRealBayIdx.length > 0 && H > 0 && immCanCount > 0) {
           const { evalLeaf: leafVal, themeBaseScore } = buildUgLeafEvaluator(
             rules,
@@ -12194,6 +12574,7 @@
             releasableRealBayIdxs,
             { ...opts, planMode, _batchCache: batchCache }
           );
+          leafValFn = leafVal;
           const M = makeUgModel(themeKeys, { av: true, themeScore: themeBaseScore });
           const rt = M.root({ nb: modelToRealBayIdx.length, bays: modelInitBays, H });
           holdRes = evaluateHoldDecision({
@@ -12338,7 +12719,7 @@
               activeCandidates.push({
                 b,
                 intendedMode: "send_empty",
-                sortKey: 100 + b.bayIdx,
+                sortKey: b.bayIdx,
                 holdWaitBays: []
               });
             }
@@ -12551,11 +12932,13 @@
         };
         const collectedDoneBayIdxs = /* @__PURE__ */ new Set();
         let replayOrder = 0;
+        let degradedSends = 0;
         const pendingSendEntries = [];
         for (const cand of activeCandidates) {
           const { b, intendedMode } = cand;
           if (b.st === "done") {
             if (b.themeMissing || !b.next) {
+              if (intendedMode === "collect_and_send") degradedSends++;
               const warn = b.curTheme === null ? `通道 ${b.bay} 缺少当前与下一轮主题，跳过自动派队推荐（绝不静默回退水淹），请先只领回并刷新主题。` : `通道 ${b.bay} 缺少下一轮主题（under.next 缺失），跳过自动派队推荐（绝不静默回退水淹），请先只领回看刷新后的主题再派。`;
               if (!warnings.includes(warn)) warnings.push(warn);
               collectedDoneBayIdxs.add(b.bayIdx);
@@ -12578,6 +12961,7 @@
             simState.occ[b.bayIdx] = null;
             const clashingBays = findRedrawClashes(b.bayIdx, b.next);
             if (clashingBays.length > 0) {
+              if (intendedMode === "collect_and_send") degradedSends++;
               if (intendedMode === "collect_only" || sendsRemaining <= 0) {
                 simState.occ[b.bayIdx] = b.curTheme;
                 const heldNote = `先卡着别领（领回后的「${zhTheme(b.next)}」会与通道 ${clashingBays.join("、")} 撞主题，等前置领完后再领）`;
@@ -12652,6 +13036,7 @@
             continue;
           }
           if (b.themeMissing || !b.next) {
+            if (intendedMode === "send_empty") degradedSends++;
             const warn = `通道 ${b.bay} 缺少当前主题（under.next 缺失），跳过自动配队推荐，请先刷新地下通道。`;
             if (!warnings.includes(warn)) warnings.push(warn);
             bayInputs.push({
@@ -12669,6 +13054,7 @@
           }
           const emptyClashes = findRedrawClashes(b.bayIdx, b.next);
           if (emptyClashes.length > 0) {
+            if (intendedMode === "send_empty") degradedSends++;
             const warn = `通道 ${b.bay} 当前主题「${zhTheme(b.next)}」与通道 ${emptyClashes.join("、")} 撞主题将触发重抽，跳过自动配队，请先刷新地下通道看重抽结果再派。`;
             warnings.push(warn);
             bayInputs.push({
@@ -12714,6 +13100,56 @@
               theme: b.curTheme,
               next: b.next,
               execOrder: 200 + b.bayIdx
+            });
+          }
+        }
+        let fallbackQuota = Math.min(sendsRemaining, degradedSends);
+        if (fallbackQuota > 0) {
+          const fallbackCandidates = [];
+          const releasedModelBays = [];
+          for (const realIdx of collectedDoneBayIdxs) {
+            const mIdx = realToModelBayIdx.get(realIdx);
+            if (mIdx !== void 0) releasedModelBays.push(mIdx);
+          }
+          for (let idx = 0; idx < bayInputs.length; idx++) {
+            const bi = bayInputs[idx];
+            if (bi.actionMode !== "skip_empty" || bi.themeMissing || bi.wouldRedraw || !bi.next) continue;
+            const b = parsedBays[bi.bayIdx ?? bi.bay - 1];
+            if (!b || b.st !== "empty" || b.themeMissing || !b.next) continue;
+            if (findRedrawClashes(b.bayIdx, b.next).length > 0) continue;
+            const mIdx = realToModelBayIdx.get(b.bayIdx) ?? 0;
+            const score = leafValFn ? leafValFn({
+              key: b.next,
+              themes: [b.next],
+              bays: [mIdx],
+              busy: [],
+              av: [releasedModelBays]
+            }) : 0;
+            fallbackCandidates.push({ inputIdx: idx, b, score });
+          }
+          fallbackCandidates.sort((a, b) => b.score - a.score || a.b.bayIdx - b.b.bayIdx);
+          for (const fc of fallbackCandidates) {
+            if (fallbackQuota <= 0 || sendsRemaining <= 0) break;
+            const { b } = fc;
+            if (!b.next || findRedrawClashes(b.bayIdx, b.next).length > 0) continue;
+            fallbackQuota--;
+            sendsRemaining--;
+            const sendTheme = b.next;
+            simState.occ[b.bayIdx] = sendTheme;
+            simState.next[b.bayIdx] = null;
+            bayInputs[fc.inputIdx] = {
+              bay: b.bay,
+              bayIdx: b.bayIdx,
+              st: b.st,
+              actionMode: "send_empty",
+              theme: sendTheme,
+              next: b.next,
+              execOrder: replayOrder++
+            };
+            pendingSendEntries.push({
+              inputIdx: fc.inputIdx,
+              sendTheme,
+              releasedSnapshot: new Set(collectedDoneBayIdxs)
             });
           }
         }
@@ -21078,10 +21514,70 @@
     }
     return out;
   }
+  var ENCOUNTER_POOL_NODE_CACHE = /* @__PURE__ */ new WeakMap();
+  var ENCOUNTER_POOL_NODE_CACHE_MAX = 512;
+  var lastParisDayHour = -1;
+  var lastParisDayVal = 0;
+  function cachedParisDayNumber(nowMs) {
+    const hourBucket = Math.floor(nowMs / 36e5);
+    if (hourBucket === lastParisDayHour) return lastParisDayVal;
+    const val = parisDayNumber(nowMs);
+    lastParisDayHour = hourBucket;
+    lastParisDayVal = val;
+    return val;
+  }
+  function serializeRelevantGiftsSig(hab, gifts) {
+    if (!hab) return "";
+    let sig = "";
+    for (const ck of Object.keys(hab)) {
+      if (ck.startsWith("quest:")) {
+        sig += gifts?.[ck.slice(6)] ? "1" : "0";
+      }
+    }
+    return sig;
+  }
+  function serializeNodePoolKey(node) {
+    return [
+      node.name ?? "",
+      node.kind ?? "",
+      node.type ?? "",
+      node.bg ?? "",
+      node.scene ?? "",
+      node.indoor === void 0 ? "" : node.indoor ? "1" : "0",
+      node.ch ?? "",
+      node.habitat ?? "",
+      node.areas?.length ? node.areas.join(",") : "",
+      node.lv ? `${node.lv[0]}-${node.lv[1]}` : "",
+      node.dex ? `${node.dex[0]}-${node.dex[1]}` : "",
+      node.species?.length ? node.species.join(",") : "",
+      node.special ? "1" : "0",
+      node.pool ? JSON.stringify(node.pool) : "",
+      node.weather ?? "",
+      node.climate == null ? "" : typeof node.climate === "string" ? node.climate : JSON.stringify(node.climate)
+    ].join("");
+  }
   function buildEncounterPoolForNode(node, ch, save, rules, nowMs, opts = {}) {
     const dt = getDaytimePhase(toSaveLike(save), rules, nowMs, { ...opts, chapter: ch });
-    const pDayNum = parisDayNumber(nowMs);
-    const hab = resolveHabitatWithExtras(node, rules, pDayNum);
+    const pDayNum = cachedParisDayNumber(nowMs);
+    const wx = getNodeWeather(node, ch, save, rules, nowMs, opts) ?? "";
+    const specialWx = node.special ? getNodeWeather({ ...node, bg: "prairie", climate: void 0 }, ch, save, rules, nowMs, opts) ?? "" : "";
+    const rawHabKey = habitatKeyOfNode(node);
+    const rawHab = rawHabKey ? rules.habitats[rawHabKey] ?? null : null;
+    const giftsSig = serializeRelevantGiftsSig(rawHab, save?.adv?.gifts);
+    const travelTo = save?.travel?.to;
+    const travelKey = travelTo && travelTo.length > 0 ? travelTo.join(",") : "";
+    const linkObj = save?.link;
+    const linkKey = linkObj ? `1:${linkObj.side ?? ""}` : "0";
+    const cacheKey = `${ch}|${dt.index}|${dt.key}|${dt.season}|${pDayNum}|${wx}|${specialWx}|${giftsSig}|${travelKey}|${linkKey}|${serializeNodePoolKey(node)}`;
+    let rulesCache = ENCOUNTER_POOL_NODE_CACHE.get(rules);
+    if (rulesCache) {
+      const hit = rulesCache.get(cacheKey);
+      if (hit !== void 0) return hit;
+    } else {
+      rulesCache = /* @__PURE__ */ new Map();
+      ENCOUNTER_POOL_NODE_CACHE.set(rules, rulesCache);
+    }
+    const hab = rawHab ? resolveHabitatWithExtras(node, rules, pDayNum) : null;
     let pool = null;
     if (hab) {
       const mPool = buildHabitatPool(hab, node, ch, save, rules, nowMs, opts).filter((x) => x.w > 0);
@@ -21106,6 +21602,10 @@
     if (node.dex) {
       out = out.filter((x) => x.id >= node.dex[0] && x.id <= node.dex[1]);
     }
+    if (rulesCache.size >= ENCOUNTER_POOL_NODE_CACHE_MAX) {
+      rulesCache.clear();
+    }
+    rulesCache.set(cacheKey, out);
     return out;
   }
 
