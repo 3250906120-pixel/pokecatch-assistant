@@ -1,33 +1,33 @@
 {
   "schemaVersion": 2,
   "channel": "prod",
-  "version": "2.1.119",
+  "version": "2.1.120",
   "gameVersion": "v0.6.35",
-  "publishedAt": "2026-12-29T16:57:44.491Z",
-  "coreSha256": "95519d8699987ca57ad0741983c43b51915d46e217e37b90716a003818825167",
-  "bundleSha256": "5705ac70fb925561b42284bdb148b971669da49b43a14c2831a95e5f2166f99a",
-  "bundleRawUrl": "https://gist.githubusercontent.com/3250906120-pixel/081f22851e192490b9d0bf4cf10347c9/raw/18dffe41fcb2db95018e4d51be004ea099627c57/psyduck-standalone.user.js",
+  "publishedAt": "2026-12-29T18:46:56.651Z",
+  "coreSha256": "3381c908ad0057a615a2f8f4dd90637f7e5b5080fdc486c820392b48c26c2a39",
+  "bundleSha256": "471d68689e10a637604327cb21a87f862e93ad34f9cc330c76051fe4d109a302",
+  "bundleRawUrl": "https://gist.githubusercontent.com/3250906120-pixel/081f22851e192490b9d0bf4cf10347c9/raw/76baee9e8affe70301b1093beee0a8d2398cd22b/psyduck-standalone.user.js",
   "rulesSha256": "86457e42588c0cad1d078062e5d8c522b6f7271014f016d2419378f8c04bfc05",
-  "rulesRawUrl": "https://gist.githubusercontent.com/3250906120-pixel/081f22851e192490b9d0bf4cf10347c9/raw/18dffe41fcb2db95018e4d51be004ea099627c57/psyduck-rules-v0.6.35.json",
+  "rulesRawUrl": "https://gist.githubusercontent.com/3250906120-pixel/081f22851e192490b9d0bf4cf10347c9/raw/76baee9e8affe70301b1093beee0a8d2398cd22b/psyduck-rules-v0.6.35.json",
   "mirrorBaseUrl": "https://3250906120-pixel.github.io/pokecatch-assistant",
   "mirrorMetaUrl": "https://3250906120-pixel.github.io/pokecatch-assistant/updates/prod/pokecatch_update_meta.json",
-  "mirrorBundleUrl": "https://3250906120-pixel.github.io/pokecatch-assistant/updates/prod/psyduck-prod-v2.1.119.user.js",
+  "mirrorBundleUrl": "https://3250906120-pixel.github.io/pokecatch-assistant/updates/prod/psyduck-prod-v2.1.120.user.js",
   "mirrorRulesUrl": "https://3250906120-pixel.github.io/pokecatch-assistant/updates/prod/psyduck-rules-v0.6.35.json",
-  "changelogRawUrl": "https://gist.githubusercontent.com/3250906120-pixel/081f22851e192490b9d0bf4cf10347c9/raw/18dffe41fcb2db95018e4d51be004ea099627c57/game-changelogs-zh.json",
+  "changelogRawUrl": "https://gist.githubusercontent.com/3250906120-pixel/081f22851e192490b9d0bf4cf10347c9/raw/76baee9e8affe70301b1093beee0a8d2398cd22b/game-changelogs-zh.json",
   "changelogSha256": "08eb93fd614666fe57d58aaa1a78c3d35843da6ca5450fda25c65c7b7232d002",
   "sprites": {
     "bonk": {
-      "rawUrl": "https://gist.githubusercontent.com/3250906120-pixel/081f22851e192490b9d0bf4cf10347c9/raw/18dffe41fcb2db95018e4d51be004ea099627c57/psyduck-bonk-sprites.json",
+      "rawUrl": "https://gist.githubusercontent.com/3250906120-pixel/081f22851e192490b9d0bf4cf10347c9/raw/76baee9e8affe70301b1093beee0a8d2398cd22b/psyduck-bonk-sprites.json",
       "sha256": "05325b4217ee6b761281aad9fe9faad27648aab55c0dde85df9961f84c91b3e8",
       "bytes": 273422
     },
     "idle": {
-      "rawUrl": "https://gist.githubusercontent.com/3250906120-pixel/081f22851e192490b9d0bf4cf10347c9/raw/18dffe41fcb2db95018e4d51be004ea099627c57/psyduck-idle-sprite.json",
+      "rawUrl": "https://gist.githubusercontent.com/3250906120-pixel/081f22851e192490b9d0bf4cf10347c9/raw/76baee9e8affe70301b1093beee0a8d2398cd22b/psyduck-idle-sprite.json",
       "sha256": "3ba28bedfd875024ffcc13857b4ca78477c382e7cbcee89ef046cb14b3832296",
       "bytes": 74977
     },
     "mood": {
-      "rawUrl": "https://gist.githubusercontent.com/3250906120-pixel/081f22851e192490b9d0bf4cf10347c9/raw/18dffe41fcb2db95018e4d51be004ea099627c57/psyduck-mood-sprites.json",
+      "rawUrl": "https://gist.githubusercontent.com/3250906120-pixel/081f22851e192490b9d0bf4cf10347c9/raw/76baee9e8affe70301b1093beee0a8d2398cd22b/psyduck-mood-sprites.json",
       "sha256": "f651e0cd57be99accf9f2747fb5b60bf4adf5e5e8ff5503af89639a1dbd277da",
       "bytes": 207374
     }
